@@ -1,3 +1,31 @@
+## v1.0.0
+
+✨ Features
+- Add native 3D GLB/GLTF thumbnail generation and interactive 3D model viewer
+- Support custom plugin panels and global plugin keyboard shortcuts
+
+⚡ Perf
+- Overhaul large-folder scanning, LIFO cancellable thumbnails, and virtual grid rendering for 10,000+ files
+- Switch viewer color grading to zero-copy WebGL preview with proper context disposal
+
+🐛 Fixes
+- Fix duplicate color filter preview, tone curve division-by-zero, and EXIF thumbnail orientation
+- Fix missing global thumbnail cache clear, recursive folder watcher, and dev updater repo config
+
+---
+
+✨ 新特性
+- 新增原生 3D GLB/GLTF 缩略图生成与交互式 3D 模型查看器
+- 支持插件自定义分屏面板与全局插件快捷键触发
+
+⚡ 性能
+- 重构万级文件扫描、可取消视口优先缩略图调度与虚拟网格渲染管线
+- 查看器调色切换为零拷贝 WebGL 直绘预览并完善上下文资源释放
+
+🐛 修复
+- 修复调色预览双重滤镜叠加、色调曲线除零异常与缩略图 EXIF 方向错误
+- 修复全局缩略图缓存清理缺失、递归目录监听失效与开发态更新仓库配置错误
+
 ## v0.9.20
 
 ✨ Features
