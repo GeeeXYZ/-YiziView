@@ -80,10 +80,8 @@ jobs:
         run: npm run build:extra
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # macOS Apple Notarization (signing uses pre-configured CSC_KEYCHAIN from previous step)
-          APPLE_ID: ${{ matrix.os == 'macos-latest' && secrets.APPLE_ID || '' }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.os == 'macos-latest' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ matrix.os == 'macos-latest' && secrets.APPLE_TEAM_ID || '' }}
+          # Apple notarization temporarily disabled while Developer Program agreement is pending
+          # To re-enable notarization, restore APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
