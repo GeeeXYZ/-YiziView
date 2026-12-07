@@ -79,6 +79,7 @@
     "react-dom": "^19.2.0",
     "react-image-crop": "^11.0.10",
     "sharp": "^0.34.5",
+    "three": "^0.187.0",
     "uuid": "^13.0.0"
   },
   "devDependencies": {

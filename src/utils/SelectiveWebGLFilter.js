@@ -83,6 +83,25 @@ export class SelectiveWebGLFilter {
         
         this.curveTexture = this.gl.createTexture();
         this.gl.useProgram(this.program);
+        this.uploadedImage = null;
+        this.disposed = false;
+    }
+
+    dispose() {
+        if (this.disposed || !this.gl) return;
+        this.disposed = true;
+        try {
+            if (this.texture) this.gl.deleteTexture(this.texture);
+            if (this.curveTexture) this.gl.deleteTexture(this.curveTexture);
+            if (this.positionBuffer) this.gl.deleteBuffer(this.positionBuffer);
+            if (this.texCoordBuffer) this.gl.deleteBuffer(this.texCoordBuffer);
+            if (this.program) this.gl.deleteProgram(this.program);
+            const loseExt = this.gl.getExtension('WEBGL_lose_context');
+            if (loseExt) loseExt.loseContext();
+        } catch { /* ignore context loss errors */ }
+        this.uploadedImage = null;
+        this.gl = null;
+        this.canvas = null;
     }
 
     createProgram(vsSource, fsSource) {
@@ -251,27 +270,31 @@ export class SelectiveWebGLFilter {
         `;
     }
 
-    render(imageElement, options) {
-        if (!imageElement.naturalWidth || !imageElement.naturalHeight) return null;
-        
+    render(imageElement, options, maxDimOverride = null) {
+        if (this.disposed || !this.gl || !imageElement?.naturalWidth || !imageElement?.naturalHeight) return null;
+
+        const maxW = maxDimOverride || this.maxWidth;
+        const maxH = maxDimOverride || this.maxHeight;
+
         let w = imageElement.naturalWidth;
         let h = imageElement.naturalHeight;
-        
-        let scale = 1;
-        if (w > this.maxWidth || h > this.maxHeight) {
-            scale = Math.min(this.maxWidth / w, this.maxHeight / h);
+
+        if (w > maxW || h > maxH) {
+            const scale = Math.min(maxW / w, maxH / h);
             w = Math.round(w * scale);
             h = Math.round(h * scale);
         }
 
-        this.canvas.width = w;
-        this.canvas.height = h;
+        if (this.canvas.width !== w || this.canvas.height !== h) {
+            this.canvas.width = w;
+            this.canvas.height = h;
+        }
         this.gl.viewport(0, 0, w, h);
-        
+
         // 1. Setup Curve Lookup Texture Pipeline
-        const curvePoints = options.adjustCurve || [{x: 0, y: 0}, {x: 255, y: 255}];
+        const curvePoints = options.adjustCurve || [{ x: 0, y: 0 }, { x: 255, y: 255 }];
         const lut = createCurveLUT(curvePoints);
-        
+
         this.gl.activeTexture(this.gl.TEXTURE1);
         this.gl.bindTexture(this.gl.TEXTURE_2D, this.curveTexture);
         this.gl.texImage2D(this.gl.TEXTURE_2D, 0, this.gl.LUMINANCE, 256, 1, 0, this.gl.LUMINANCE, this.gl.UNSIGNED_BYTE, lut);
@@ -280,10 +303,13 @@ export class SelectiveWebGLFilter {
         this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_WRAP_S, this.gl.CLAMP_TO_EDGE);
         this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_WRAP_T, this.gl.CLAMP_TO_EDGE);
 
-        // 2. Setup Main Image Pipeline
+        // 2. Setup Main Image Texture (avoid redundant GPU upload while dragging sliders on the same source image)
         this.gl.activeTexture(this.gl.TEXTURE0);
         this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture);
-        this.gl.texImage2D(this.gl.TEXTURE_2D, 0, this.gl.RGBA, this.gl.RGBA, this.gl.UNSIGNED_BYTE, imageElement);
+        if (this.uploadedImage !== imageElement) {
+            this.gl.texImage2D(this.gl.TEXTURE_2D, 0, this.gl.RGBA, this.gl.RGBA, this.gl.UNSIGNED_BYTE, imageElement);
+            this.uploadedImage = imageElement;
+        }
 
         this.gl.useProgram(this.program);
         this.gl.enableVertexAttribArray(this.positionLocation);

@@ -1,49 +1,61 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 
 const ExpandedFoldersContext = createContext({
     expandedSet: new Set(),
-    setFolderExpanded: (path, expanded) => { },
-    collapseAll: () => { }
+    setFolderExpanded: () => {},
+    collapseAll: () => {}
 });
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useExpandedFolders = () => useContext(ExpandedFoldersContext);
 
 export const ExpandedFoldersProvider = ({ children }) => {
-    const [expandedSet, setExpandedSet] = useState(new Set());
-    const [isLoaded, setIsLoaded] = useState(false);
+    const [expandedSet, setExpandedSet] = useState(() => new Set());
 
-    // Initial load
+    // Non-blocking initial load with safe error fallback so startup never hangs on a blank screen
     useEffect(() => {
+        let active = true;
         const load = async () => {
-            const folders = await window.electron.getExpandedFolders();
-            setExpandedSet(new Set(folders));
-            setIsLoaded(true);
+            try {
+                if (window.electron?.getExpandedFolders) {
+                    const folders = await window.electron.getExpandedFolders();
+                    if (active && Array.isArray(folders)) {
+                        setExpandedSet(new Set(folders));
+                    }
+                }
+            } catch (err) {
+                console.error('Failed to load expanded folders:', err);
+            }
         };
         load();
+        return () => { active = false; };
     }, []);
 
-    const setFolderExpanded = (path, expanded) => {
-        // Optimistic update
-        setExpandedSet(prev => {
-            const newSet = new Set(prev);
-            if (expanded) newSet.add(path);
-            else newSet.delete(path);
-            return newSet;
+    const setFolderExpanded = useCallback((path, expanded) => {
+        setExpandedSet((prev) => {
+            const hasPath = prev.has(path);
+            if ((expanded && hasPath) || (!expanded && !hasPath)) return prev;
+            const next = new Set(prev);
+            if (expanded) next.add(path);
+            else next.delete(path);
+            return next;
         });
 
-        // Persist
-        window.electron.setFolderExpanded(path, expanded);
-    };
+        window.electron?.setFolderExpanded?.(path, expanded);
+    }, []);
 
-    const collapseAll = () => {
-        setExpandedSet(new Set());
-        window.electron.collapseAllExpandedFolders();
-    };
+    const collapseAll = useCallback(() => {
+        setExpandedSet((prev) => (prev.size === 0 ? prev : new Set()));
+        window.electron?.collapseAllExpandedFolders?.();
+    }, []);
 
-    if (!isLoaded) return null; // Or a loading spinner?
+    const value = useMemo(
+        () => ({ expandedSet, setFolderExpanded, collapseAll }),
+        [expandedSet, setFolderExpanded, collapseAll]
+    );
 
     return (
-        <ExpandedFoldersContext.Provider value={{ expandedSet, setFolderExpanded, collapseAll }}>
+        <ExpandedFoldersContext.Provider value={value}>
             {children}
         </ExpandedFoldersContext.Provider>
     );

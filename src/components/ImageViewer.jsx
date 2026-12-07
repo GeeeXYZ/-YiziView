@@ -1,9 +1,18 @@
-import React, { useEffect, useState, useRef, useCallback } from 'react'
-import { Heart, Crop, Check, X as XIcon, Paintbrush, RotateCcw, RotateCw, Eraser, Minus, Plus, Eye, EyeOff, SlidersHorizontal, ArrowUpFromLine, GripHorizontal, Activity } from 'lucide-react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
+import { Heart, Crop, Check, X as XIcon, Paintbrush, RotateCcw, RotateCw, Eraser, Minus, Plus, Eye, EyeOff, SlidersHorizontal, GripHorizontal, Activity } from 'lucide-react';
 import ToneCurve from './ToneCurve';
-import ReactCrop, { centerCrop, makeAspectCrop } from 'react-image-crop';
+import ReactCrop from 'react-image-crop';
 import 'react-image-crop/dist/ReactCrop.css';
 import { SelectiveWebGLFilter } from '../utils/SelectiveWebGLFilter';
+import ModelViewer from './ModelViewer';
+import { isVideoFile, isModelFile, getModelExtension } from '../utils/mediaTypes';
+import { formatTriangleCount } from '../utils/gltfLoaderFactory';
+import { metadataStore, useFavoritesSet, useGradingIntensity, toLocalMediaUrl } from '../stores/metadataStore';
+
+const MAX_DRAW_HISTORY = 30;
+const DEFAULT_CURVE = [{ x: 0, y: 0 }, { x: 255, y: 255 }];
+const DEFAULT_SELECTIVE_SAT = { reds: 0, yellows: 0, greens: 0, cyans: 0, blues: 0, magentas: 0 };
+const DEFAULT_GRADING_POINT = { x: 0, y: 0 };
 
 const rotateSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="black" stroke-width="4" d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path stroke="black" stroke-width="4" d="M21 3v5h-5"/><path stroke="white" stroke-width="2" d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path stroke="white" stroke-width="2" d="M21 3v5h-5"/></svg>';
 const rotateCursorIcon = `url('data:image/svg+xml;charset=utf-8,${encodeURIComponent(rotateSvg)}') 12 12, auto`;
@@ -76,7 +85,9 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
     const [position, setPosition] = useState({ x: 0, y: 0 });
     const [isDragging, setIsDragging] = useState(false);
     const [isAutoPlay, setIsAutoPlay] = useState(false);
-    const [isFav, setIsFav] = useState(false);
+    const favSet = useFavoritesSet();
+    const isFav = Boolean(image?.path && favSet.has(image.path));
+    const gradingIntensity = useGradingIntensity();
     const containerRef = useRef(null);
     const pointerDownTargetRef = useRef(null);
 
@@ -88,7 +99,8 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
     const [isEditing, setIsEditing] = useState(false); // Only true when brush/crop is actively selected
     const [editTool, setEditTool] = useState(null); // null | 'brush' | 'crop' | 'adjust'
 
-    const isVideo = image?.path && /\.(mp4|webm|mov|mkv)$/i.test(image.path);
+    const isVideo = isVideoFile(image?.path || image?.url);
+    const isModel = isModelFile(image?.path || image?.url);
 
     // ===== Adjust State =====
     const [adjustBrightness, setAdjustBrightness] = useState(100);
@@ -96,31 +108,45 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
     const [adjustContrast, setAdjustContrast] = useState(100);
     const [adjustSaturation, setAdjustSaturation] = useState(100);
     const [adjustHue, setAdjustHue] = useState(0);
-    const [selectiveSat, setSelectiveSat] = useState({
-        reds: 0, yellows: 0, greens: 0, cyans: 0, blues: 0, magentas: 0
+    const [selectiveSat, setSelectiveSat] = useState(DEFAULT_SELECTIVE_SAT);
+    const [gradingShadows, setGradingShadows] = useState(DEFAULT_GRADING_POINT);
+    const [gradingMidtones, setGradingMidtones] = useState(DEFAULT_GRADING_POINT);
+    const [gradingHighlights, setGradingHighlights] = useState(DEFAULT_GRADING_POINT);
+    const [gradingPresets, setGradingPresets] = useState(() => {
+        try { return JSON.parse(localStorage.getItem('settings_grading_presets') || '[null, null, null, null]'); }
+        catch { return [null, null, null, null]; }
     });
-    const [gradingShadows, setGradingShadows] = useState({x: 0, y: 0});
-    const [gradingMidtones, setGradingMidtones] = useState({x: 0, y: 0});
-    const [gradingHighlights, setGradingHighlights] = useState({x: 0, y: 0});
-    const [gradingIntensity, setGradingIntensity] = useState(() => localStorage.getItem('settings_grading_intensity') || '36');
-    const [gradingPresets, setGradingPresets] = useState(() => JSON.parse(localStorage.getItem('settings_grading_presets') || '[null, null, null, null]'));
     const [justSavedPreset, setJustSavedPreset] = useState(null);
     const [renamingPreset, setRenamingPreset] = useState(null);
-    const [renameValue, setRenameValue] = useState("");
-    
-    const [adjustCurve, setAdjustCurve] = useState([{x:0, y:0}, {x:255, y:255}]);
+    const [renameValue, setRenameValue] = useState('');
+
+    const [adjustCurve, setAdjustCurve] = useState(DEFAULT_CURVE);
     const [showCurvePicker, setShowCurvePicker] = useState(false);
-    
-    const [previewObjectURL, setPreviewObjectURL] = useState(null);
+
     const webGLFilterRef = useRef(null);
-    
-    // Listen for setting changes
+
+    // Ensure WebGL resources and context are always disposed on unmount (prevents context exhaustion)
     useEffect(() => {
-        const handleSettingsUpdate = () => {
-            setGradingIntensity(localStorage.getItem('settings_grading_intensity') || '36');
+        return () => {
+            if (webGLFilterRef.current) {
+                webGLFilterRef.current.dispose();
+                webGLFilterRef.current = null;
+            }
         };
-        window.addEventListener('settings-updated', handleSettingsUpdate);
-        return () => window.removeEventListener('settings-updated', handleSettingsUpdate);
+    }, []);
+
+    const resetAdjustments = useCallback(() => {
+        setAdjustBrightness(100);
+        setAdjustTemperature(0);
+        setAdjustContrast(100);
+        setAdjustSaturation(100);
+        setAdjustHue(0);
+        setSelectiveSat(DEFAULT_SELECTIVE_SAT);
+        setGradingShadows(DEFAULT_GRADING_POINT);
+        setGradingMidtones(DEFAULT_GRADING_POINT);
+        setGradingHighlights(DEFAULT_GRADING_POINT);
+        setAdjustCurve(DEFAULT_CURVE);
+        setShowCurvePicker(false);
     }, []);
 
     // ===== Brush State =====
@@ -134,7 +160,6 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
 
     // ===== Cropping State =====
     const [crop, setCrop] = useState();
-    const [completedCrop, setCompletedCrop] = useState(null);
     const [aspect, setAspect] = useState(undefined);
     const [canvasAspectRatio, setCanvasAspectRatio] = useState(1);
     const [isSaving, setIsSaving] = useState(false);
@@ -160,40 +185,43 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
         catch { return { x: 0, y: 0 }; }
     });
     const toolbarDragStartRef = useRef(null);
+    const toolbarCleanupRef = useRef(null);
 
     const handleToolbarPointerDown = (e) => {
         if (e.target.closest('button') || e.target.closest('input')) return;
-        
+
+        if (toolbarCleanupRef.current) toolbarCleanupRef.current();
+
         toolbarDragStartRef.current = {
             startX: e.clientX,
             startY: e.clientY,
             initialX: toolbarPos.x,
             initialY: toolbarPos.y
         };
-        window.addEventListener('pointermove', handleToolbarPointerMove);
-        window.addEventListener('pointerup', handleToolbarPointerUp);
-    };
 
-    const handleToolbarPointerMove = (e) => {
-        if (!toolbarDragStartRef.current) return;
-        const dx = e.clientX - toolbarDragStartRef.current.startX;
-        const dy = e.clientY - toolbarDragStartRef.current.startY;
-        setToolbarPos({
-            x: toolbarDragStartRef.current.initialX + dx,
-            y: toolbarDragStartRef.current.initialY + dy
-        });
-    };
+        const onMove = (me) => {
+            if (!toolbarDragStartRef.current) return;
+            setToolbarPos({
+                x: toolbarDragStartRef.current.initialX + (me.clientX - toolbarDragStartRef.current.startX),
+                y: toolbarDragStartRef.current.initialY + (me.clientY - toolbarDragStartRef.current.startY)
+            });
+        };
 
-    const handleToolbarPointerUp = () => {
-        toolbarDragStartRef.current = null;
-        window.removeEventListener('pointermove', handleToolbarPointerMove);
-        window.removeEventListener('pointerup', handleToolbarPointerUp);
+        const cleanup = () => {
+            toolbarDragStartRef.current = null;
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', cleanup);
+            toolbarCleanupRef.current = null;
+        };
+
+        toolbarCleanupRef.current = cleanup;
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', cleanup);
     };
 
     useEffect(() => {
         return () => {
-            window.removeEventListener('pointermove', handleToolbarPointerMove);
-            window.removeEventListener('pointerup', handleToolbarPointerUp);
+            if (toolbarCleanupRef.current) toolbarCleanupRef.current();
         };
     }, []);
 
@@ -243,7 +271,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                     navigator.keyboard.unlock();
                 }
                 if (document.fullscreenElement) {
-                    document.exitFullscreen().catch(e => {});
+                    document.exitFullscreen().catch(() => {});
                 }
             };
         }
@@ -265,53 +293,30 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
         return image.url;
     };
 
-    // ===== Resolution Info =====
+    // ===== Resolution / 3D Model Info =====
     const [resolution, setResolution] = useState(null);
+    const handleModelStats = useCallback((stats) => {
+        if (!stats) return;
+        const parts = [formatTriangleCount(stats.triangles)];
+        if (stats.meshes > 0) parts.push(`${stats.meshes} mesh${stats.meshes > 1 ? 'es' : ''}`);
+        if (stats.animations > 0) parts.push(`${stats.animations} anim`);
+        setResolution(parts.join(' · '));
+    }, []);
+
     useEffect(() => {
-        if (image) {
+        if (!image) return;
+        if (isModel) {
+            setResolution(getModelExtension(image.path || image.url));
+        } else {
             setResolution(null);
-            const imgUrl = getActiveUrl();
-            if (imgUrl && !isVideo) {
-                const img = new Image();
-                img.onload = () => setResolution(`${img.naturalWidth} × ${img.naturalHeight}`);
-                img.src = imgUrl;
-            }
         }
-    }, [image, forceImageUrl, isVideo]);
+    }, [image, forceImageUrl, isModel]);
 
     // ===== Favorites =====
-    useEffect(() => {
-        if (image) {
-            const favs = JSON.parse(localStorage.getItem('yizi_fav_images') || '[]');
-            setIsFav(favs.includes(image.path));
-        }
-    }, [image]);
-
-    useEffect(() => {
-        const handleFavUpdate = () => {
-            if (image) {
-                const favs = JSON.parse(localStorage.getItem('yizi_fav_images') || '[]');
-                setIsFav(favs.includes(image.path));
-            }
-        };
-        window.addEventListener('fav-images-updated', handleFavUpdate);
-        return () => window.removeEventListener('fav-images-updated', handleFavUpdate);
-    }, [image]);
-
     const toggleFavorite = (e) => {
         e.stopPropagation();
-        if (!image) return;
-        const favs = JSON.parse(localStorage.getItem('yizi_fav_images') || '[]');
-        const currentlyFav = favs.includes(image.path);
-        let newFavs;
-        if (currentlyFav) {
-            newFavs = favs.filter(p => p !== image.path);
-        } else {
-            newFavs = [...favs, image.path];
-        }
-        localStorage.setItem('yizi_fav_images', JSON.stringify(newFavs));
-        setIsFav(!currentlyFav);
-        window.dispatchEvent(new Event('fav-images-updated'));
+        if (!image?.path) return;
+        metadataStore.toggleFavorite(image.path);
     };
 
     // ===== AutoPlay =====
@@ -359,8 +364,8 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
 
             // Navigation (only outside edit mode)
             if (!isEditing) {
-                if (e.key === 'ArrowRight') { onNext(); return; }
-                if (e.key === 'ArrowLeft') { onPrev(); return; }
+                if (e.key === 'ArrowRight') { if (onNext) onNext(); return; }
+                if (e.key === 'ArrowLeft') { if (onPrev) onPrev(); return; }
                 if (e.key === 'Delete' || e.key === 'Backspace') {
                     if (onDelete) onDelete();
                     return;
@@ -371,8 +376,8 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                     toggleFavorite(e);
                     return;
                 }
-                // T → toggle toolbar visibility
-                if (e.key.toLowerCase() === 't') {
+                // T → toggle toolbar visibility (images only)
+                if (!isVideo && !isModel && e.key.toLowerCase() === 't') {
                     e.preventDefault();
                     setShowToolbar(prev => {
                         if (!prev) setToolbarPos({ x: 0, y: 0 });
@@ -382,8 +387,8 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                 }
             }
 
-            // Edit tool shortcuts (when toolbar is shown)
-            if (showToolbar) {
+            // Edit tool shortcuts (when toolbar is shown for raster images)
+            if (showToolbar && !isVideo && !isModel) {
                 if (e.key.toLowerCase() === 'c') { e.preventDefault(); switchTool('crop'); return; }
                 if (e.key.toLowerCase() === 'b') { e.preventDefault(); switchTool('brush'); return; }
                 if (e.key.toLowerCase() === 'a') { e.preventDefault(); switchTool('adjust'); return; }
@@ -413,7 +418,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [onClose, onNext, onPrev, onDelete, isEditing, editTool, isSaving, showToolbar, brushSize]);
+    }, [onClose, onNext, onPrev, onDelete, isEditing, editTool, isSaving, showToolbar, brushSize, isVideo, isModel]);
 
 
     // ===== Reset on image change =====
@@ -424,17 +429,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
         setIsEditing(false);
         setRotation(0);
         setCropBgColor('#FAFAFA');
-
-        setAdjustBrightness(100);
-        setAdjustTemperature(0);
-        setAdjustContrast(100);
-        setAdjustSaturation(100);
-        setAdjustHue(0);
-        setSelectiveSat({ reds: 0, yellows: 0, greens: 0, cyans: 0, blues: 0, magentas: 0 });
-        setGradingShadows({x: 0, y: 0});
-        setGradingMidtones({x: 0, y: 0});
-        setGradingHighlights({x: 0, y: 0});
-        setPreviewObjectURL(null);
+        resetAdjustments();
 
         const savedAspect = localStorage.getItem('last_crop_aspect');
         const savedTargetW = localStorage.getItem('last_crop_target_w') || '';
@@ -445,32 +440,37 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
 
         const initialCrop = { unit: '%', width: 100, height: 100, x: 0, y: 0 };
         setCrop(initialCrop);
-        setCompletedCrop(null);
         percentCropRef.current = initialCrop;
 
         setForceImageUrl(null);
+        baseImageRef.current = null;
         drawHistoryRef.current = [];
-    }, [image]);
+    }, [image, resetAdjustments]);
 
-    // ===== Unified Base Canvas Loader =====
+    // ===== Unified Base Canvas Loader (loads source image ONCE per image/save, never per slider drag) =====
     useEffect(() => {
-        if (!isEditing) return;
+        if (!isEditing || isVideo || isModel) return;
 
+        let cancelled = false;
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
+            if (cancelled) return;
             baseImageRef.current = img;
-            // Use rAF to ensure the new canvas DOM is committed after tool switch
+            setResolution(`${img.naturalWidth} × ${img.naturalHeight}`);
             requestAnimationFrame(() => {
-                drawRotatedCanvas();
+                if (cancelled) return;
+                drawRotatedCanvasRef.current?.();
                 if (editTool === 'brush') {
                     setTimeout(setupDrawCanvas, 50);
                 }
             });
         };
-        img.onerror = () => console.error('Failed to load image for rotation');
-        img.src = previewObjectURL || getActiveUrl();
-    }, [isEditing, image, forceImageUrl, previewObjectURL, editTool]);
+        img.onerror = () => console.error('Failed to load image for editing');
+        img.src = getActiveUrl();
+
+        return () => { cancelled = true; };
+    }, [isEditing, image, forceImageUrl, isVideo, isModel]);
 
     // ===== Crop Box Initialization =====
     // Padding ratio for outpaint cropping: 0.5 = 50% of image size on each side
@@ -525,7 +525,6 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                     };
                 }
                 setCrop(newPercentCrop);
-                setCompletedCrop(null);
                 percentCropRef.current = newPercentCrop;
             }
         }, 150);
@@ -533,50 +532,88 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
     }, [isEditing, editTool, aspect]);
 
 
-    const drawRotatedCanvas = () => {
+    const drawRotatedCanvasRef = useRef(null);
+
+    const drawRotatedCanvas = useCallback(() => {
         if (!baseImageRef.current || !imgRef.current) return;
         const img = baseImageRef.current;
         const canvas = imgRef.current;
         if (typeof canvas.getContext !== 'function') return;
         const ctx = canvas.getContext('2d');
 
+        const hasSelective = Object.values(selectiveSat).some((v) => v !== 0);
+        const hasGrading = gradingShadows.x !== 0 || gradingShadows.y !== 0 || gradingMidtones.x !== 0 || gradingMidtones.y !== 0 || gradingHighlights.x !== 0 || gradingHighlights.y !== 0;
+        const hasBasicAdjust = adjustBrightness !== 100 || adjustContrast !== 100 || adjustSaturation !== 100 || adjustHue !== 0 || adjustTemperature !== 0;
+        const hasCurve = adjustCurve.length !== 2 || adjustCurve[0].y !== 0 || adjustCurve[1].y !== 255 || adjustCurve[0].x !== 0 || adjustCurve[1].x !== 255;
+        const needsWebGL = hasSelective || hasGrading || hasBasicAdjust || hasCurve;
+
+        // Zero-copy WebGL preview: render directly to GPU canvas without WebP encode/decode round-trip
+        // and WITHOUT applying a duplicate 2D ctx.filter!
+        let drawable = img;
+        if (needsWebGL) {
+            try {
+                if (!webGLFilterRef.current) {
+                    webGLFilterRef.current = new SelectiveWebGLFilter(2048, 2048);
+                }
+                const filteredCanvas = webGLFilterRef.current.render(img, {
+                    brightness: adjustBrightness,
+                    temperature: adjustTemperature,
+                    contrast: adjustContrast,
+                    saturation: adjustSaturation,
+                    hue: adjustHue,
+                    selectiveSat,
+                    gradingShadows,
+                    gradingMidtones,
+                    gradingHighlights,
+                    gradingIntensity,
+                    adjustCurve
+                }, 2048);
+                if (filteredCanvas) drawable = filteredCanvas;
+            } catch (e) {
+                console.error('WebGL Filter Error:', e);
+            }
+        }
+
         const r = ((rotation % 360) + 360) % 360;
         const rad = (r * Math.PI) / 180;
 
-        let cw = img.width, ch = img.height;
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        let cw = srcW;
+        let ch = srcH;
         if (r !== 0) {
             const absCos = Math.abs(Math.cos(rad));
             const absSin = Math.abs(Math.sin(rad));
-            cw = Math.round(img.width * absCos + img.height * absSin);
-            ch = Math.round(img.width * absSin + img.height * absCos);
+            cw = Math.round(srcW * absCos + srcH * absSin);
+            ch = Math.round(srcW * absSin + srcH * absCos);
         }
 
-        // In crop mode, add padding around the image for outpainting
         const isCropMode = editTool === 'crop';
         const padX = isCropMode ? Math.round(cw * CROP_PAD) : 0;
         const padY = isCropMode ? Math.round(ch * CROP_PAD) : 0;
         const totalW = cw + padX * 2;
         const totalH = ch + padY * 2;
 
-        canvas.width = totalW;
-        canvas.height = totalH;
+        if (canvas.width !== totalW || canvas.height !== totalH) {
+            canvas.width = totalW;
+            canvas.height = totalH;
+        } else {
+            ctx.clearRect(0, 0, totalW, totalH);
+        }
         setCanvasAspectRatio(totalW / totalH);
-        
+
+        ctx.save();
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
 
-        // Fill padding area with checkerboard pattern to indicate outpaint zone
         if (isCropMode) {
-            // Draw bg color base
             ctx.fillStyle = cropBgColor;
             ctx.fillRect(0, 0, totalW, totalH);
 
-            // Draw subtle checkerboard in padding area only
             const gridSize = 12;
             ctx.fillStyle = 'rgba(128,128,128,0.08)';
             for (let gy = 0; gy < totalH; gy += gridSize) {
                 for (let gx = 0; gx < totalW; gx += gridSize) {
-                    // Skip the image area
                     if (gx >= padX && gx < padX + cw && gy >= padY && gy < padY + ch) continue;
                     if ((Math.floor(gx / gridSize) + Math.floor(gy / gridSize)) % 2 === 0) {
                         ctx.fillRect(gx, gy, gridSize, gridSize);
@@ -584,82 +621,25 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                 }
             }
         }
-        
-        const hasAdjustments = adjustBrightness !== 100 || adjustContrast !== 100 || adjustSaturation !== 100 || adjustHue !== 0 || adjustTemperature !== 0;
-        if (hasAdjustments) {
-            ctx.filter = `brightness(${adjustBrightness}%) contrast(${adjustContrast}%) saturate(${adjustSaturation}%) hue-rotate(${adjustHue}deg)`;
-        }
 
         ctx.translate(padX + cw / 2, padY + ch / 2);
         ctx.rotate(rad);
-        ctx.drawImage(img, -img.width / 2, -img.height / 2);
-    };
+        ctx.drawImage(drawable, -srcW / 2, -srcH / 2, srcW, srcH);
+        ctx.restore();
+    }, [
+        rotation, editTool, cropBgColor,
+        adjustBrightness, adjustTemperature, adjustContrast, adjustSaturation, adjustHue,
+        selectiveSat, gradingShadows, gradingMidtones, gradingHighlights, gradingIntensity, adjustCurve,
+        CROP_PAD
+    ]);
 
-    useEffect(() => { drawRotatedCanvas(); }, [rotation, adjustBrightness, adjustTemperature, adjustContrast, adjustSaturation, adjustHue, previewObjectURL, editTool, cropBgColor]);
-
-    // ===== Selective Saturation Preview Generate =====
-    const updateSelectivePreview = useCallback(() => {
-        const hasSelective = Object.values(selectiveSat).some(v => v !== 0);
-        const hasGrading = gradingShadows.x !== 0 || gradingShadows.y !== 0 || gradingMidtones.x !== 0 || gradingMidtones.y !== 0 || gradingHighlights.x !== 0 || gradingHighlights.y !== 0;
-        const hasAdjustments = adjustBrightness !== 100 || adjustContrast !== 100 || adjustSaturation !== 100 || adjustHue !== 0 || adjustTemperature !== 0;
-        const hasCurve = adjustCurve.length !== 2 || adjustCurve[0].y !== 0 || adjustCurve[1].y !== 255 || adjustCurve[0].x !== 0 || adjustCurve[1].x !== 255;
-        
-        if (!hasSelective && !hasGrading && !hasAdjustments && !hasCurve) {
-            setPreviewObjectURL(null);
-            return;
-        }
-        
-        if (!webGLFilterRef.current) {
-            try {
-                webGLFilterRef.current = new SelectiveWebGLFilter(4096, 4096);
-            } catch (e) {
-                console.error("WebGL Filter Error:", e);
-                return;
-            }
-        }
-
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
-            const options = {
-                brightness: adjustBrightness,
-                temperature: adjustTemperature,
-                contrast: adjustContrast,
-                saturation: adjustSaturation,
-                hue: adjustHue,
-                selectiveSat,
-                gradingShadows,
-                gradingMidtones,
-                gradingHighlights,
-                gradingIntensity,
-                adjustCurve
-            };
-            const canvas = webGLFilterRef.current.render(img, options);
-            if (!canvas) return;
-            
-            canvas.toBlob(blob => {
-                const url = URL.createObjectURL(blob);
-                setPreviewObjectURL(prev => {
-                    if (prev) URL.revokeObjectURL(prev);
-                    return url;
-                });
-            }, 'image/webp', 0.90);
-        };
-        img.src = getActiveUrl();
-    }, [selectiveSat, gradingShadows, gradingMidtones, gradingHighlights, gradingIntensity, adjustBrightness, adjustTemperature, adjustContrast, adjustSaturation, adjustHue, adjustCurve, image]);
+    drawRotatedCanvasRef.current = drawRotatedCanvas;
 
     useEffect(() => {
-        const t = setTimeout(() => {
-             updateSelectivePreview();
-        }, 30);
-        return () => clearTimeout(t);
-    }, [selectiveSat, gradingShadows, gradingMidtones, gradingHighlights, gradingIntensity, adjustBrightness, adjustTemperature, adjustContrast, adjustSaturation, adjustHue, updateSelectivePreview]);
-
-    useEffect(() => {
-        return () => {
-           if (previewObjectURL) URL.revokeObjectURL(previewObjectURL);
-        }
-    }, [previewObjectURL]);
+        if (!isEditing) return;
+        const rafId = requestAnimationFrame(() => drawRotatedCanvas());
+        return () => cancelAnimationFrame(rafId);
+    }, [isEditing, drawRotatedCanvas]);
 
     // ===== Drawing Canvas Setup =====
     const setupDrawCanvas = useCallback(() => {
@@ -729,26 +709,28 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
         }
     }, [isEditing, editTool, setupDrawCanvas]); // Removed zoom dependency
 
-    // Restore drawing from history
+    // Restore latest drawing snapshot cleanly (each snapshot is already cumulative)
     const restoreDrawHistory = () => {
         const canvas = drawCanvasRef.current;
-        if (!canvas) return;
+        if (!canvas || drawHistoryRef.current.length === 0) return;
         const ctx = canvas.getContext('2d');
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        for (const imageData of drawHistoryRef.current) {
-            const tempCanvas = document.createElement('canvas');
-            tempCanvas.width = imageData.width;
-            tempCanvas.height = imageData.height;
-            tempCanvas.getContext('2d').putImageData(imageData, 0, 0);
-            ctx.drawImage(tempCanvas, 0, 0, canvas.width, canvas.height);
-        }
+        const latest = drawHistoryRef.current[drawHistoryRef.current.length - 1];
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = latest.width;
+        tempCanvas.height = latest.height;
+        tempCanvas.getContext('2d').putImageData(latest, 0, 0);
+        ctx.drawImage(tempCanvas, 0, 0, canvas.width, canvas.height);
     };
 
-    // Save current canvas state for undo
+    // Save current canvas state for undo with bounded memory depth
     const saveDrawState = () => {
         const canvas = drawCanvasRef.current;
-        if (!canvas) return;
+        if (!canvas || canvas.width === 0 || canvas.height === 0) return;
         const ctx = canvas.getContext('2d');
+        if (drawHistoryRef.current.length >= MAX_DRAW_HISTORY) {
+            drawHistoryRef.current.shift();
+        }
         drawHistoryRef.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
     };
 
@@ -840,6 +822,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
 
     // ===== Zoom Handler =====
     useEffect(() => {
+        if (isVideo || isModel) return;
         const handleWheel = (e) => {
             if (!containerRef.current || !containerRef.current.contains(e.target)) return;
             e.preventDefault();
@@ -848,7 +831,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
         };
         window.addEventListener('wheel', handleWheel, { passive: false });
         return () => window.removeEventListener('wheel', handleWheel);
-    }, [isEditing, editTool]);
+    }, [isEditing, editTool, isVideo, isModel]);
 
     // ===== Drag Handlers (non-edit mode) =====
     const handleMouseDown = (e) => {
@@ -887,12 +870,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
             setShowToolbar(false);
             setIsEditing(false);
             setEditTool(null);
-            
-            // Revert adjust tools on close 
-            setAdjustBrightness(100); setAdjustTemperature(0); setAdjustContrast(100); setAdjustSaturation(100); setAdjustHue(0);
-            setSelectiveSat({ reds: 0, yellows: 0, greens: 0, cyans: 0, blues: 0, magentas: 0 });
-            setGradingShadows({x: 0, y: 0}); setGradingMidtones({x: 0, y: 0}); setGradingHighlights({x: 0, y: 0});
-            setPreviewObjectURL(null);
+            resetAdjustments();
         } else {
             setIsAutoPlay(false);
             setShowToolbar(true);
@@ -909,12 +887,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
         setEditTool(null);
         setRotation(0);
         drawHistoryRef.current = [];
-        
-        // Restore values
-        setAdjustBrightness(100); setAdjustContrast(100); setAdjustSaturation(100); setAdjustHue(0);
-        setSelectiveSat({ reds: 0, yellows: 0, greens: 0, cyans: 0, blues: 0, magentas: 0 });
-        setGradingShadows({x: 0, y: 0}); setGradingMidtones({x: 0, y: 0}); setGradingHighlights({x: 0, y: 0});
-        setPreviewObjectURL(null);
+        resetAdjustments();
     };
 
     const switchTool = (tool) => {
@@ -971,7 +944,6 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                     height: (cropH / canvasH) * 100
                 };
                 setCrop(newPercentCrop);
-                setCompletedCrop(null);
                 percentCropRef.current = newPercentCrop;
             }
         }
@@ -1007,7 +979,6 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
             height: (cropH / canvasH) * 100
         };
         setCrop(newPercentCrop);
-        setCompletedCrop(null);
         percentCropRef.current = newPercentCrop;
     };
 
@@ -1100,7 +1071,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                         gradingIntensity,
                         adjustCurve
                     };
-                    const outCanvas = webGLFilterRef.current.render(srcImg, options);
+                    const outCanvas = webGLFilterRef.current.render(srcImg, options, 8192);
                     
                     if (outCanvas) {
                         canvasCtx.drawImage(outCanvas, 0, 0, srcImg.naturalWidth, srcImg.naturalHeight);
@@ -1142,7 +1113,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
 
                 if (result.success) {
                     if (overwrite) {
-                        setForceImageUrl(`media://local/${encodeURIComponent(image.path)}?t=${result.timestamp || Date.now()}`);
+                        setForceImageUrl(`${toLocalMediaUrl(image.path)}?t=${result.timestamp || Date.now()}`);
                         window.dispatchEvent(new CustomEvent('image-updated', {
                             detail: { path: image.path, timestamp: result.timestamp || Date.now() }
                         }));
@@ -1219,7 +1190,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                     const result = await window.electron.cropImage(image.path, cropData);
                     if (result.success) {
                         if (overwrite) {
-                            setForceImageUrl(`media://local/${encodeURIComponent(image.path)}?t=${result.timestamp || Date.now()}`);
+                            setForceImageUrl(`${toLocalMediaUrl(image.path)}?t=${result.timestamp || Date.now()}`);
                             window.dispatchEvent(new CustomEvent('image-updated', {
                                 detail: { path: image.path, timestamp: result.timestamp || Date.now() }
                             }));
@@ -1303,7 +1274,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                     const result = await window.electron.saveEditedImage(image.path, dataUrl, overwrite);
                     if (result.success) {
                         if (overwrite) {
-                            setForceImageUrl(`media://local/${encodeURIComponent(image.path)}?t=${result.timestamp || Date.now()}`);
+                            setForceImageUrl(`${toLocalMediaUrl(image.path)}?t=${result.timestamp || Date.now()}`);
                             window.dispatchEvent(new CustomEvent('image-updated', {
                                 detail: { path: image.path, timestamp: result.timestamp || Date.now() }
                             }));
@@ -1368,7 +1339,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                 </button>
 
                 {/* Toolbar Toggle */}
-                {!isVideo && (
+                {!isVideo && !isModel && (
                     <button
                         onClick={toggleToolbar}
                         className={`p-2 rounded-full hover:bg-black/50 transition-all flex items-center justify-center drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)] ${!showToolbar ? 'text-gray-400' : 'text-white/80 hover:text-white'}`}
@@ -1412,6 +1383,11 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                         className="w-full h-full object-contain pointer-events-auto"
                         onClick={(e) => e.stopPropagation()}
                     />
+                ) : isModel ? (
+                    <ModelViewer
+                        url={getActiveUrl()}
+                        onStats={handleModelStats}
+                    />
                 ) : (
                     <div style={{
                         transform: `translate(${position.x}px, ${position.y}px) scale(${zoom})`,
@@ -1441,7 +1417,9 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                             setIsArbitraryRotating(true);
                             setHoverCursor(rotateCursorIcon);
 
-                            const box = document.querySelector('.ReactCrop__child-wrapper').getBoundingClientRect();
+                            const wrapperEl = containerRef.current?.querySelector('.ReactCrop__child-wrapper');
+                            if (!wrapperEl) return;
+                            const box = wrapperEl.getBoundingClientRect();
                             const cx = box.left + box.width / 2;
                             const cy = box.top + box.height / 2;
                             const angle = Math.atan2(e.clientY - cy, e.clientX - cx);
@@ -1484,7 +1462,6 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                                             percentCropRef.current = percentCrop;
                                         }}
                                         onComplete={(c, percentCrop) => {
-                                            setCompletedCrop(c);
                                             percentCropRef.current = percentCrop || crop;
                                         }}
                                         aspect={effectiveAspect}
@@ -1521,28 +1498,19 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
                             </div>
                         ) : (
                             <div className="relative w-full h-full flex items-center justify-center">
-                                {(() => {
-                                    const hasSelectiveOn = Object.values(selectiveSat).some(v => v !== 0);
-                                    const hasGradingOn = gradingShadows.x !== 0 || gradingShadows.y !== 0 || gradingMidtones.x !== 0 || gradingMidtones.y !== 0 || gradingHighlights.x !== 0 || gradingHighlights.y !== 0;
-                                    const hasAdjustmentsOn = adjustBrightness !== 100 || adjustContrast !== 100 || adjustSaturation !== 100 || adjustHue !== 0 || adjustTemperature !== 0;
-                                    const hasAdvanced = hasSelectiveOn || hasGradingOn || hasAdjustmentsOn;
-                                    
-                                    return (
-                                        <img
-                                            ref={imgRef}
-                                            src={previewObjectURL || getActiveUrl()}
-                                            alt={image.name}
-                                            style={{
-                                                maxWidth: '100vw',
-                                                maxHeight: '100vh',
-                                                width: '100%',
-                                                height: '100%',
-                                                filter: hasAdvanced ? 'none' : `brightness(${adjustBrightness}%) contrast(${adjustContrast}%) saturate(${adjustSaturation}%) hue-rotate(${adjustHue}deg)`
-                                            }}
-                                            className="object-contain select-none block"
-                                        />
-                                    );
-                                })()}
+                                <img
+                                    ref={imgRef}
+                                    src={getActiveUrl()}
+                                    alt={image.name}
+                                    onLoad={(e) => setResolution(`${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)}
+                                    style={{
+                                        maxWidth: '100vw',
+                                        maxHeight: '100vh',
+                                        width: '100%',
+                                        height: '100%',
+                                    }}
+                                    className="object-contain select-none block"
+                                />
                             </div>
                         )}
                     </div>
@@ -1550,7 +1518,7 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
             </div>
 
             {/* ===== Action Bar ===== */}
-            {showToolbar && !isVideo && (
+            {showToolbar && !isVideo && !isModel && (
                 <div 
                     className="edit-action-bar absolute bottom-10 left-1/2 bg-neutral-900/95 backdrop-blur border border-neutral-700 p-2 rounded-xl flex flex-col gap-2 shadow-2xl z-[80] transition-colors max-w-[98vw]" 
                     style={{ transform: `translate(calc(-50% + ${toolbarPos.x}px), ${toolbarPos.y}px)` }}
@@ -2023,20 +1991,47 @@ const ImageViewer = ({ image, onClose, onNext, onPrev, onDelete, contained = fal
 
             {/* Navigation Areas (hidden during edit) */}
             {!isEditing && (
-                <>
-                    <div
-                        className={`absolute left-0 top-0 ${isVideo ? 'bottom-24' : 'bottom-0'} w-24 hover:bg-white/5 flex items-center justify-center cursor-pointer group transition-colors`}
-                        onClick={(e) => { e.stopPropagation(); onPrev(); }}
-                    >
-                        <div className="opacity-0 group-hover:opacity-100 text-white text-4xl">‹</div>
-                    </div>
-                    <div
-                        className={`absolute right-0 top-0 ${isVideo ? 'bottom-24' : 'bottom-0'} w-24 hover:bg-white/5 flex items-center justify-center cursor-pointer group transition-colors z-[55]`}
-                        onClick={(e) => { e.stopPropagation(); onNext(); }}
-                    >
-                        <div className="opacity-0 group-hover:opacity-100 text-white text-4xl">›</div>
-                    </div>
-                </>
+                isModel ? (
+                    <>
+                        {onPrev && (
+                            <button
+                                className="absolute left-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/45 hover:bg-black/75 border border-white/15 text-white/75 hover:text-white flex items-center justify-center backdrop-blur-md transition-all z-[65] text-2xl leading-none"
+                                onClick={(e) => { e.stopPropagation(); onPrev(); }}
+                                title="Previous (←)"
+                            >
+                                ‹
+                            </button>
+                        )}
+                        {onNext && (
+                            <button
+                                className="absolute right-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/45 hover:bg-black/75 border border-white/15 text-white/75 hover:text-white flex items-center justify-center backdrop-blur-md transition-all z-[65] text-2xl leading-none"
+                                onClick={(e) => { e.stopPropagation(); onNext(); }}
+                                title="Next (→)"
+                            >
+                                ›
+                            </button>
+                        )}
+                    </>
+                ) : (
+                    <>
+                        {onPrev && (
+                            <div
+                                className={`absolute left-0 top-0 ${isVideo ? 'bottom-24' : 'bottom-0'} w-24 hover:bg-white/5 flex items-center justify-center cursor-pointer group transition-colors`}
+                                onClick={(e) => { e.stopPropagation(); onPrev(); }}
+                            >
+                                <div className="opacity-0 group-hover:opacity-100 text-white text-4xl">‹</div>
+                            </div>
+                        )}
+                        {onNext && (
+                            <div
+                                className={`absolute right-0 top-0 ${isVideo ? 'bottom-24' : 'bottom-0'} w-24 hover:bg-white/5 flex items-center justify-center cursor-pointer group transition-colors z-[55]`}
+                                onClick={(e) => { e.stopPropagation(); onNext(); }}
+                            >
+                                <div className="opacity-0 group-hover:opacity-100 text-white text-4xl">›</div>
+                            </div>
+                        )}
+                    </>
+                )
             )}
 
         </div>

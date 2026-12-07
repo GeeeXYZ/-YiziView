@@ -1,22 +1,18 @@
 import React, { useState, useEffect, useRef } from 'react';
 
-const InputModal = ({ title, initialValue = '', placeholder, onConfirm, onCancel, isOpen }) => {
+const InputModalContent = ({ title, initialValue = '', placeholder, onConfirm, onCancel }) => {
     const [value, setValue] = useState(initialValue);
     const inputRef = useRef(null);
 
     useEffect(() => {
-        if (isOpen) {
-            setValue(initialValue);
-            setTimeout(() => {
-                if (inputRef.current) {
-                    inputRef.current.focus();
-                    inputRef.current.select();
-                }
-            }, 50);
-        }
-    }, [isOpen, initialValue]);
-
-    if (!isOpen) return null;
+        const timer = setTimeout(() => {
+            if (inputRef.current) {
+                inputRef.current.focus();
+                inputRef.current.select();
+            }
+        }, 50);
+        return () => clearTimeout(timer);
+    }, []);
 
     const handleSubmit = (e) => {
         e.preventDefault();
@@ -55,6 +51,11 @@ const InputModal = ({ title, initialValue = '', placeholder, onConfirm, onCancel
             </div>
         </div>
     );
+};
+
+const InputModal = ({ isOpen, ...props }) => {
+    if (!isOpen) return null;
+    return <InputModalContent key={`${props.title}:${props.initialValue}`} {...props} />;
 };
 
 export default InputModal;

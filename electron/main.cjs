@@ -8,8 +8,120 @@ const { pathToFileURL } = require('url');
 let sharp;
 try {
   sharp = require('sharp');
+  // Disable libvips file cache so Windows does not hold open locks (EBUSY) on renamed/deleted images
+  sharp.cache(false);
 } catch (e) {
   console.error('Failed to load sharp:', e);
+}
+
+// --- Shared Main Process Helpers ---
+const toMediaUrl = (filePath) => {
+  if (!filePath) return '';
+  return pathToFileURL(filePath).href.replace(/^file:\/{3}/, 'media://local/');
+};
+
+const normalizePathKey = (p) => (p ? path.normalize(p).toLowerCase() : '');
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+  if (!items || items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const current = nextIndex++;
+      if (current >= items.length) break;
+      results[current] = await mapper(items[current], current);
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+}
+
+const getThumbnailCacheDir = () => path.join(app.getPath('userData'), 'thumbnails');
+let thumbnailCacheDirReady = false;
+async function ensureThumbnailCacheDir() {
+  const dir = getThumbnailCacheDir();
+  if (!thumbnailCacheDirReady) {
+    await fs.mkdir(dir, { recursive: true });
+    thumbnailCacheDirReady = true;
+  }
+  return dir;
+}
+
+async function deleteThumbnailsForPaths(filePaths) {
+  if (!filePaths || filePaths.length === 0) return 0;
+  const cacheDir = getThumbnailCacheDir();
+  let cacheFiles;
+  try {
+    cacheFiles = await fs.readdir(cacheDir);
+  } catch {
+    return 0;
+  }
+
+  const hashSet = new Set(
+    filePaths.filter(Boolean).map((p) => crypto.createHash('md5').update(p).digest('hex'))
+  );
+  if (hashSet.size === 0) return 0;
+
+  const toDelete = cacheFiles.filter((file) => {
+    const sepIdx = file.indexOf('_');
+    const dotIdx = file.indexOf('.');
+    const prefix = sepIdx !== -1 ? file.slice(0, sepIdx) : (dotIdx !== -1 ? file.slice(0, dotIdx) : file);
+    return hashSet.has(prefix);
+  });
+
+  let deletedCount = 0;
+  await mapWithConcurrency(toDelete, 32, async (cacheFile) => {
+    try {
+      await fs.unlink(path.join(cacheDir, cacheFile));
+      deletedCount++;
+    } catch { }
+  });
+  return deletedCount;
+}
+
+// --- Serialized In-Memory File Tags Store (eliminates Read-Modify-Write races) ---
+const fileTagsPath = path.join(app.getPath('userData'), 'file_tags.json');
+let fileTagsCache = null;
+let fileTagsLoadPromise = null;
+let fileTagsWriteChain = Promise.resolve();
+
+async function getFileTagsStore() {
+  if (fileTagsCache !== null) return fileTagsCache;
+  if (!fileTagsLoadPromise) {
+    fileTagsLoadPromise = fs.readFile(fileTagsPath, 'utf-8')
+      .then((data) => {
+        const parsed = JSON.parse(data);
+        fileTagsCache = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+        return fileTagsCache;
+      })
+      .catch(() => {
+        fileTagsCache = {};
+        return fileTagsCache;
+      })
+      .finally(() => {
+        fileTagsLoadPromise = null;
+      });
+  }
+  return fileTagsLoadPromise;
+}
+
+function mutateFileTagsStore(mutator) {
+  const run = fileTagsWriteChain.then(async () => {
+    const store = await getFileTagsStore();
+    const changed = await mutator(store);
+    if (changed) {
+      await fs.writeFile(fileTagsPath, JSON.stringify(store, null, 2));
+    }
+    return changed;
+  });
+  fileTagsWriteChain = run.catch((err) => {
+    console.error('[FileTagsStore] Persist error:', err);
+  });
+  return run;
 }
 
 const { autoUpdater } = require('electron-updater');
@@ -190,17 +302,16 @@ app.whenReady().then(async () => {
   // Must happen BEFORE cache clearing so that stale bytecode for old plugin URLs is purged
   await pluginManager.init();
 
-  // Clear all caches after OTA swap to prevent stale code contamination
+  // Clear HTTP & V8 code caches ONLY after an OTA plugin swap so normal cold starts remain fast
   try {
-    const { session } = require('electron');
-    await session.defaultSession.clearCache(); // Clear HTTP disk cache (latest.yml + plugin assets)
-    await session.defaultSession.clearCodeCaches({}); // Clear V8 compiled bytecode cache for ALL URLs
-    const updaterCacheDir = path.join(app.getPath('appData'), '../Local', 'yiziview-updater', 'pending');
-    await fs.rm(updaterCacheDir, { recursive: true, force: true });
     if (pluginManager.otaSwapPerformed) {
+      const { session } = require('electron');
+      await session.defaultSession.clearCache();
+      await session.defaultSession.clearCodeCaches({});
       console.log('[PluginManager] Post-swap cache purge complete (HTTP + CodeCache)');
     }
-    console.log('[updater] Successfully cleared old updater temporary files and caches');
+    const updaterCacheDir = path.join(app.getPath('appData'), '../Local', 'yiziview-updater', 'pending');
+    await fs.rm(updaterCacheDir, { recursive: true, force: true });
   } catch (e) {
     console.log('[updater] Clean up non-critical cache skipped:', e.message);
   }
@@ -296,10 +407,12 @@ ipcMain.handle('plugin-open-wx-login', async (event, payload) => {
     `state=${encodeURIComponent(state)}` +
     "#wechat_redirect";
 
-  // 保证登录窗口是唯一的
+  // Ensure singleton login window without duplicating event listeners on reuse
+  let isNewWindow = false;
   if (global.wxLoginWindow && !global.wxLoginWindow.isDestroyed()) {
     global.wxLoginWindow.focus();
   } else {
+    isNewWindow = true;
     global.wxLoginWindow = new BrowserWindow({
       parent: mainWindow,
       modal: false,
@@ -321,115 +434,127 @@ ipcMain.handle('plugin-open-wx-login', async (event, payload) => {
     });
     global.wxLoginWindow.on('closed', () => {
       global.wxLoginWindow = null;
+      global.wxLoginContext = null;
     });
   }
   const loginWindow = global.wxLoginWindow;
 
-  attachHtmlFriendlyHeaders(loginWindow.webContents.session);
-  loginWindow.loadURL(wxLoginUrl);
+  // Update mutable session context for the active login attempt
+  global.wxLoginContext = {
+    sender: event.sender,
+    needsPhone,
+    closedSent: false,
+  };
 
-  let wxLoginClosedSent = false;
+  if (isNewWindow) {
+    attachHtmlFriendlyHeaders(loginWindow.webContents.session);
 
-  // Inject dark theme CSS after the WeChat page finishes loading
-  loginWindow.webContents.on('did-finish-load', () => {
-    const currentUrl = loginWindow.webContents.getURL();
-    
-    // If it's the backend redirect page, replace the entire body with a custom UI
-    if (currentUrl.startsWith(WECHAT_REDIRECT_URI)) {
-      // 1. Kick off original login flow early
-      if (!wxLoginClosedSent && !event.sender.isDestroyed()) {
-        event.sender.send('wx-login-closed');
-        wxLoginClosedSent = true;
+    // Inject dark theme CSS after the WeChat page finishes loading
+    loginWindow.webContents.on('did-finish-load', () => {
+      const ctx = global.wxLoginContext;
+      if (!ctx) return;
+      const currentUrl = loginWindow.webContents.getURL();
+
+      // If it's the backend redirect page, replace the entire body with a custom UI
+      if (currentUrl.startsWith(WECHAT_REDIRECT_URI)) {
+        // 1. Kick off original login flow early
+        if (!ctx.closedSent && !ctx.sender.isDestroyed()) {
+          ctx.sender.send('wx-login-closed');
+          ctx.closedSent = true;
+        }
+
+        const phoneHtml = ctx.needsPhone ? `
+              <div style="margin-top: 30px; width: 100%; max-width: 260px; text-align: center; display: flex; flex-direction: column; gap: 12px; align-items: center;">
+                <p style="color: #888; font-size: 12px; letter-spacing: 1px;">Please enter your mobile number<br>to complete registration</p>
+                <input type="text" id="phone_input" placeholder="Phone Number" style="width: 200px; background: #222; border: 1px solid #444; color: white; padding: 10px 14px; border-radius: 6px; outline: none; text-align: center; font-size: 14px; letter-spacing: 1px;" />
+                <button onclick="window.location.href='https://phone-submit/?phone=' + document.getElementById('phone_input').value" style="width: 200px; background: #3b82f6; border: none; color: white; padding: 10px 14px; border-radius: 6px; cursor: pointer; font-weight: bold; letter-spacing: 1px; margin-top: 4px;">CONTINUE</button>
+              </div>
+        ` : `
+              <div style="margin-top: 30px; text-align: center;">
+                <p style="color: #888; font-size: 13px;">Login Complete. You can now close this window.</p>
+              </div>
+        `;
+
+        if (!ctx.needsPhone) {
+          setTimeout(() => {
+            if (loginWindow && !loginWindow.isDestroyed()) {
+              loginWindow.close();
+            }
+          }, 1500);
+        }
+
+        loginWindow.webContents.executeJavaScript(`
+          document.body.innerHTML = \`
+            <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; background-color: #111; color: #fff; font-family: ui-sans-serif, system-ui, sans-serif;">
+              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 20px;">
+                <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
+                <polyline points="22 4 12 14.01 9 11.01"></polyline>
+              </svg>
+              <h2 style="font-size: 16px; font-weight: 500; letter-spacing: 2px; color: #eee; margin: 0; text-align: center;">AUTHORIZATION SUCCESS</h2>
+              \${ \`${phoneHtml}\` }
+            </div>
+          \`;
+        `).catch(() => {});
+      } else {
+        // It's the WeChat QR code page
+        loginWindow.webContents.insertCSS(`
+          body, html {
+            background: #111 !important;
+            color: #ccc !important;
+          }
+          .wrp_code {
+            background: #1a1a1a !important;
+            border-radius: 12px !important;
+            border: 1px solid #333 !important;
+            padding: 20px !important;
+          }
+          .title {
+            color: #eee !important;
+          }
+          .info {
+            color: #888 !important;
+          }
+          .qrcode img, .impowerBox .qrcode img {
+            border-radius: 8px !important;
+          }
+          /* Hide unnecessary WeChat branding noise */
+          .status_browser, .faq, .os-tips, .norma498l_title_desc {
+            display: none !important;
+          }
+          /* Overall container centering */
+          .login_container, .qrcode_container, .wrp_code_login, .impowerBox {
+            background: transparent !important;
+          }
+        `).catch(() => {});
       }
+    });
 
-      const phoneHtml = needsPhone ? `
-            <div style="margin-top: 30px; width: 100%; max-width: 260px; text-align: center; display: flex; flex-direction: column; gap: 12px; align-items: center;">
-              <p style="color: #888; font-size: 12px; letter-spacing: 1px;">Please enter your mobile number<br>to complete registration</p>
-              <input type="text" id="phone_input" placeholder="Phone Number" style="width: 200px; background: #222; border: 1px solid #444; color: white; padding: 10px 14px; border-radius: 6px; outline: none; text-align: center; font-size: 14px; letter-spacing: 1px;" />
-              <button onclick="window.location.href='https://phone-submit/?phone=' + document.getElementById('phone_input').value" style="width: 200px; background: #3b82f6; border: none; color: white; padding: 10px 14px; border-radius: 6px; cursor: pointer; font-weight: bold; letter-spacing: 1px; margin-top: 4px;">CONTINUE</button>
-            </div>
-      ` : `
-            <div style="margin-top: 30px; text-align: center;">
-              <p style="color: #888; font-size: 13px;">Login Complete. You can now close this window.</p>
-            </div>
-      `;
-
-      if (!needsPhone) {
+    loginWindow.webContents.on('will-navigate', (e, url) => {
+      const ctx = global.wxLoginContext;
+      if (url.startsWith('https://phone-submit/?phone=')) {
+        e.preventDefault();
+        const phone = new URL(url).searchParams.get('phone');
+        if (phone && phone.trim() !== '' && ctx && !ctx.sender.isDestroyed()) {
+          ctx.sender.send('wx-login-phone', phone.trim());
+        }
         setTimeout(() => {
           if (loginWindow && !loginWindow.isDestroyed()) {
             loginWindow.close();
           }
-        }, 1500);
+        }, 300);
       }
+    });
 
-      loginWindow.webContents.executeJavaScript(`
-        document.body.innerHTML = \`
-          <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; background-color: #111; color: #fff; font-family: ui-sans-serif, system-ui, sans-serif;">
-            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 20px;">
-              <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
-              <polyline points="22 4 12 14.01 9 11.01"></polyline>
-            </svg>
-            <h2 style="font-size: 16px; font-weight: 500; letter-spacing: 2px; color: #eee; margin: 0; text-align: center;">AUTHORIZATION SUCCESS</h2>
-            \${ \`${phoneHtml}\` }
-          </div>
-        \`;
-      `).catch(() => {});
-    } else {
-      // It's the WeChat QR code page
-      loginWindow.webContents.insertCSS(`
-        body, html {
-          background: #111 !important;
-          color: #ccc !important;
-        }
-        .wrp_code {
-          background: #1a1a1a !important;
-          border-radius: 12px !important;
-          border: 1px solid #333 !important;
-          padding: 20px !important;
-        }
-        .title {
-          color: #eee !important;
-        }
-        .info {
-          color: #888 !important;
-        }
-        .qrcode img, .impowerBox .qrcode img {
-          border-radius: 8px !important;
-        }
-        /* Hide unnecessary WeChat branding noise */
-        .status_browser, .faq, .os-tips, .norma498l_title_desc {
-          display: none !important;
-        }
-        /* Overall container centering */
-        .login_container, .qrcode_container, .wrp_code_login, .impowerBox {
-          background: transparent !important;
-        }
-      `).catch(() => {});
-    }
-  });
-
-  loginWindow.webContents.on('will-navigate', (e, url) => {
-    if (url.startsWith('https://phone-submit/?phone=')) {
-      e.preventDefault();
-      const phone = new URL(url).searchParams.get('phone');
-      if (phone && phone.trim() !== '' && !event.sender.isDestroyed()) {
-        event.sender.send('wx-login-phone', phone.trim());
+    loginWindow.on('close', () => {
+      const ctx = global.wxLoginContext;
+      if (ctx && !ctx.closedSent && !ctx.sender.isDestroyed()) {
+        ctx.sender.send('wx-login-closed');
+        ctx.closedSent = true;
       }
-      setTimeout(() => {
-        if (loginWindow && !loginWindow.isDestroyed()) {
-          loginWindow.close();
-        }
-      }, 300);
-    }
-  });
+    });
+  }
 
-  loginWindow.on('close', () => {
-    // Send event back to the window that requested it, if not yet sent
-    if (!wxLoginClosedSent && !event.sender.isDestroyed()) {
-      event.sender.send('wx-login-closed');
-      wxLoginClosedSent = true;
-    }
-  });
+  loginWindow.loadURL(wxLoginUrl);
   return true;
 });
 
@@ -592,36 +717,56 @@ ipcMain.handle('select-folder', async () => {
   return result.filePaths[0];
 });
 
+ipcMain.handle('unwatch-folder', async (event, panelId) => {
+  const existingEntry = watchers.get(panelId);
+  if (existingEntry) {
+    const oldW = existingEntry.watcher || existingEntry;
+    if (oldW && typeof oldW.close === 'function') {
+      await oldW.close().catch(() => {});
+    }
+    watchers.delete(panelId);
+  }
+  return true;
+});
+
+const SUPPORTED_MEDIA_EXTENSIONS = new Set([
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff',
+  '.mp4', '.webm', '.mov', '.mkv',
+  '.glb', '.gltf'
+]);
+const SCAN_IGNORED_DIRS = new Set(['.git', 'node_modules', '.vscode', 'build', 'dist', '.yizi-thumbnails', '.thumbcache']);
+
 ipcMain.handle('scan-folder', async (event, args) => {
-  // Support both old signature (string) and new ({ path, panelId })
-  const folderPath = typeof args === 'string' ? args : args.path;
-  const panelId = typeof args === 'object' ? args.panelId : 'default';
-  const isRecursive = typeof args === 'object' ? args.isRecursive : false;
+  const folderPath = typeof args === 'string' ? args : args?.path;
+  const panelId = typeof args === 'object' ? (args?.panelId || 'default') : 'default';
+  const isRecursive = typeof args === 'object' ? Boolean(args?.isRecursive) : false;
+
+  if (!folderPath) return [];
 
   try {
-    // 1. Manage Watcher for this panel
+    // 1. Manage Watcher for this panel (must match both path AND isRecursive depth!)
     let w;
     const existingEntry = watchers.get(panelId);
 
-    // Check if we can reuse the existing watcher
-    // We now store { path, watcher } in the map
-    if (existingEntry && existingEntry.path === folderPath && existingEntry.watcher) {
+    if (
+      existingEntry &&
+      existingEntry.path === folderPath &&
+      existingEntry.isRecursive === isRecursive &&
+      existingEntry.watcher
+    ) {
       w = existingEntry.watcher;
-      // Clean up old listeners to prevent duplicates (since event.sender might have changed although unlikely in same session)
       w.removeAllListeners('add');
       w.removeAllListeners('unlink');
     } else {
-      // Close old watcher if it exists
       if (existingEntry) {
-        // Handle both legacy (direct watcher) and new ({watcher}) format
         const oldW = existingEntry.watcher || existingEntry;
         if (oldW && typeof oldW.close === 'function') {
-          await oldW.close();
+          await oldW.close().catch(() => {});
         }
       }
 
       w = chokidar.watch(folderPath, {
-        ignored: /(^|[\/\\])\../, // ignore dotfiles
+        ignored: /(^|[\/\\])\../,
         persistent: true,
         ignoreInitial: true,
         awaitWriteFinish: {
@@ -631,103 +776,101 @@ ipcMain.handle('scan-folder', async (event, args) => {
         depth: isRecursive ? undefined : 0
       });
 
-      watchers.set(panelId, { path: folderPath, watcher: w });
+      watchers.set(panelId, { path: folderPath, isRecursive, watcher: w });
     }
 
-    w.on('add', (path) => {
+    w.on('add', (changedPath) => {
       if (!event.sender.isDestroyed()) {
-        event.sender.send('folder-change', { type: 'add', path });
+        event.sender.send('folder-change', { type: 'add', path: changedPath, panelId });
       }
     });
 
-    w.on('unlink', (path) => {
+    w.on('unlink', (changedPath) => {
       if (!event.sender.isDestroyed()) {
-        event.sender.send('folder-change', { type: 'unlink', path });
+        event.sender.send('folder-change', { type: 'unlink', path: changedPath, panelId });
       }
     });
 
-    // 2. Read Files
-    let filePaths = [];
+    // 2. Collect supported media file paths
+    const mediaPaths = [];
     if (isRecursive) {
-      const ignoreDirs = ['.git', 'node_modules', '.vscode', 'build', 'dist', '.yizi-thumbnails', '.thumbcache'];
-      const walkDirIterative = async (rootDir, maxDepth = 20) => {
-          const out = [];
-          // queue of { dir, depth }
-          const queue = [{ dir: rootDir, depth: 0 }];
+      const queue = [{ dir: folderPath, depth: 0 }];
+      let head = 0;
+      const maxDepth = 20;
+      const visitedDirs = new Set([normalizePathKey(folderPath)]);
 
-          while (queue.length > 0) {
-              const { dir: currentDir, depth } = queue.shift();
-              if (depth > maxDepth) continue;
+      while (head < queue.length) {
+        const { dir: currentDir, depth } = queue[head++];
+        if (depth > maxDepth) continue;
 
-              let entries = [];
-              try {
-                  entries = await fs.readdir(currentDir, { withFileTypes: true });
-              } catch (e) {
-                  // Ignore permissions error or missing folders
-                  continue;
+        let entries;
+        try {
+          entries = await fs.readdir(currentDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            if (!entry.name.startsWith('.') && !SCAN_IGNORED_DIRS.has(entry.name)) {
+              const nextDir = path.join(currentDir, entry.name);
+              const key = normalizePathKey(nextDir);
+              if (!visitedDirs.has(key)) {
+                visitedDirs.add(key);
+                queue.push({ dir: nextDir, depth: depth + 1 });
               }
-
-              for (const entry of entries) {
-                  if (entry.isDirectory()) {
-                      if (!entry.name.startsWith('.') && !ignoreDirs.includes(entry.name)) {
-                          queue.push({ dir: path.join(currentDir, entry.name), depth: depth + 1 });
-                      }
-                  } else if (entry.isFile()) {
-                      out.push(path.join(currentDir, entry.name));
-                  }
-              }
+            }
+          } else if (entry.isFile()) {
+            const ext = path.extname(entry.name).toLowerCase();
+            if (SUPPORTED_MEDIA_EXTENSIONS.has(ext)) {
+              mediaPaths.push(path.join(currentDir, entry.name));
+            }
           }
-          return out;
-      };
-      filePaths = await walkDirIterative(folderPath);
+        }
+      }
     } else {
-      const files = await fs.readdir(folderPath);
-      filePaths = files.map(file => path.join(folderPath, file));
+      const entries = await fs.readdir(folderPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (SUPPORTED_MEDIA_EXTENSIONS.has(ext)) {
+          mediaPaths.push(path.join(folderPath, entry.name));
+        }
+      }
     }
 
-    console.log(`[Scan] Scanning ${folderPath}${isRecursive ? ' (Recursive)' : ''}, found ${filePaths.length} files`);
+    // 3. Stat media files with bounded concurrency to handle 10,000+ files cleanly
+    const images = await mapWithConcurrency(mediaPaths, 48, async (fullPath) => {
+      const file = path.basename(fullPath);
+      const mediaUrl = toMediaUrl(fullPath);
 
-    const imageExtensions = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.mp4', '.webm', '.mov', '.mkv'];
-    
-    // Map full paths to image objects
-    const images = await Promise.all(filePaths
-      .filter(fullPath => {
-        const ext = path.extname(fullPath).toLowerCase();
-        return imageExtensions.includes(ext);
-      })
-      .map(async fullPath => {
-        const file = path.basename(fullPath);
-        const fileUrl = pathToFileURL(fullPath).href; // file:///C:/...
-        const mediaUrl = fileUrl.replace('file:///', 'media://local/');
-        
-        let subDir = '';
-        if (isRecursive) {
-            const relPath = path.relative(folderPath, fullPath);
-            const parentDir = path.dirname(relPath);
-            if (parentDir !== '.' && parentDir !== '') {
-                // Ensure front-slashes for consistent cross-platform display
-                subDir = parentDir.split(path.sep).join('/');
-            }
+      let subDir = '';
+      if (isRecursive) {
+        const relPath = path.relative(folderPath, fullPath);
+        const parentDir = path.dirname(relPath);
+        if (parentDir !== '.' && parentDir !== '') {
+          subDir = parentDir.split(path.sep).join('/');
         }
+      }
 
-        let stats = { size: 0, mtimeMs: 0 };
-        try {
-          stats = await fs.stat(fullPath);
-        } catch (e) {
-          // ignore
-        }
+      let size = 0;
+      let mtimeMs = 0;
+      try {
+        const stats = await fs.stat(fullPath);
+        size = stats.size;
+        mtimeMs = stats.mtimeMs;
+      } catch { }
 
-        return {
-          name: file,
-          path: fullPath,
-          url: mediaUrl,
-          size: stats.size,
-          mtimeMs: stats.mtimeMs,
-          subDir: subDir
-        };
-      }));
+      return {
+        name: file,
+        path: fullPath,
+        url: mediaUrl,
+        size,
+        mtimeMs,
+        subDir
+      };
+    });
 
-    console.log(`[Scan] Returning ${images.length} images`);
     return images;
   } catch (error) {
     console.error('Error scanning folder:', error);
@@ -735,56 +878,53 @@ ipcMain.handle('scan-folder', async (event, args) => {
   }
 });
 
-ipcMain.handle('trash-file', async (event, filePath) => {
-  try {
-    // Normalize path to handle mixed slashes or relative paths
-    const p = path.normalize(filePath);
-    await shell.trashItem(p);
-
-    // Cleanup Metadata (Tags)
+async function trashPathsBatch(filePaths) {
+  const deletedPaths = [];
+  for (const rawPath of filePaths) {
+    if (!rawPath) continue;
     try {
-      const data = await fs.readFile(fileTagsPath, 'utf-8');
-      const fileTags = JSON.parse(data);
-
-      // Normalize the deleted file path for comparison
-      const normalizedDeletedPath = path.normalize(filePath).toLowerCase();
-
-      // Find and remove all matching entries (handles different path formats)
-      let changed = false;
-      for (const key of Object.keys(fileTags)) {
-        const normalizedKey = path.normalize(key).toLowerCase();
-        if (normalizedKey === normalizedDeletedPath) {
-          delete fileTags[key];
-          changed = true;
-          console.log(`Cleaned up tag entry for deleted file: ${key}`);
-        }
-      }
-
-      if (changed) {
-        await fs.writeFile(fileTagsPath, JSON.stringify(fileTags, null, 2));
-      }
-    } catch (e) {
-      // Ignore tag cleanup errors
-      console.error('Error cleaning up tags:', e);
+      await shell.trashItem(path.normalize(rawPath));
+      deletedPaths.push(rawPath);
+    } catch (error) {
+      console.error(`Error trashing file (${rawPath}):`, error);
     }
-
-    // Cleanup Thumbnail
-    try {
-      const cacheDir = path.join(app.getPath('userData'), 'thumbnails');
-      const hash = crypto.createHash('md5').update(filePath).digest('hex');
-      const cachePath = path.join(cacheDir, `${hash}.jpg`);
-      await fs.unlink(cachePath);
-    } catch (e) {
-      // Ignore thumbnail cleanup errors (might not exist)
-    }
-
-    return true;
-  } catch (error) {
-    console.error(`Error trashing file (${filePath}):`, error);
-    // If file doesn't exist, loop through checking?
-    // Actually, sometimes 'Failed to parse path' is due to invalid chars.
-    return false;
   }
+
+  if (deletedPaths.length === 0) return deletedPaths;
+
+  // Cleanup Metadata (Tags) in a single serialized write
+  const normalizedDeletedSet = new Set(deletedPaths.map(normalizePathKey));
+  const normalizedDeletedPrefixes = deletedPaths.map((p) => normalizePathKey(p) + path.sep);
+
+  await mutateFileTagsStore((fileTags) => {
+    let changed = false;
+    for (const key of Object.keys(fileTags)) {
+      const normKey = normalizePathKey(key);
+      if (
+        normalizedDeletedSet.has(normKey) ||
+        normalizedDeletedPrefixes.some((prefix) => normKey.startsWith(prefix))
+      ) {
+        delete fileTags[key];
+        changed = true;
+      }
+    }
+    return changed;
+  }).catch((e) => console.error('Error cleaning up tags:', e));
+
+  // Cleanup all cached thumbnail sizes for deleted paths
+  await deleteThumbnailsForPaths(deletedPaths).catch(() => {});
+
+  return deletedPaths;
+}
+
+ipcMain.handle('trash-file', async (event, filePath) => {
+  const deleted = await trashPathsBatch([filePath]);
+  return deleted.length > 0;
+});
+
+ipcMain.handle('trash-files', async (event, filePaths) => {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return [];
+  return await trashPathsBatch(filePaths);
 });
 
 ipcMain.handle('show-item-in-folder', async (event, filePath) => {
@@ -805,9 +945,48 @@ ipcMain.handle('create-folder', async (event, { parentPath, folderName }) => {
 
 ipcMain.handle('rename-item', async (event, { oldPath, newName }) => {
   try {
+    if (!oldPath || !newName || !newName.trim()) return false;
     const dir = path.dirname(oldPath);
     const newPath = path.join(dir, newName);
+
+    // Guard against silently overwriting another existing file (allow case-only rename on Windows)
+    if (normalizePathKey(oldPath) !== normalizePathKey(newPath)) {
+      try {
+        await fs.access(newPath);
+        console.warn(`Rename aborted: destination already exists (${newPath})`);
+        return false;
+      } catch {
+        // Destination does not exist — safe to rename
+      }
+    }
+
     await fs.rename(oldPath, newPath);
+
+    // Sync tag associations for renamed file or folder subtree
+    const oldNorm = normalizePathKey(oldPath);
+    const oldPrefix = oldNorm + path.sep;
+    await mutateFileTagsStore((fileTags) => {
+      let changed = false;
+      for (const key of Object.keys(fileTags)) {
+        const keyNorm = normalizePathKey(key);
+        if (keyNorm === oldNorm) {
+          fileTags[newPath] = fileTags[key];
+          if (key !== newPath) delete fileTags[key];
+          changed = true;
+        } else if (keyNorm.startsWith(oldPrefix)) {
+          const rel = path.normalize(key).substring(path.normalize(oldPath).length + 1);
+          const updatedPath = path.join(newPath, rel);
+          fileTags[updatedPath] = fileTags[key];
+          delete fileTags[key];
+          changed = true;
+        }
+      }
+      return changed;
+    }).catch(() => {});
+
+    // Cleanup stale thumbnails for old path
+    await deleteThumbnailsForPaths([oldPath]).catch(() => {});
+
     return true;
   } catch (err) {
     console.error('Rename failed', err);
@@ -941,44 +1120,39 @@ ipcMain.handle('move-items', async (event, { sourcePaths, targetPath }) => {
     }
   }
 
-  // Update tag database with new paths
+  // Update tag database with new paths using serialized store
   if (pathUpdates.length > 0) {
     try {
-      let fileTags = {};
-      try {
-        const data = await fs.readFile(fileTagsPath, 'utf-8');
-        fileTags = JSON.parse(data);
-      } catch (e) { }
+      await mutateFileTagsStore((fileTags) => {
+        let changed = false;
+        for (const { oldPath, newPath } of pathUpdates) {
+          const oldNorm = normalizePathKey(oldPath);
+          const oldNormPrefix = oldNorm + path.sep;
+          const normOldLen = path.normalize(oldPath).length;
 
-      let changed = false;
-      for (const { oldPath, newPath } of pathUpdates) {
-        // Update direct file paths
-        if (fileTags[oldPath]) {
-          fileTags[newPath] = fileTags[oldPath];
-          delete fileTags[oldPath];
-          changed = true;
-        }
-
-        // Update paths for files inside moved folders
-        const oldPathPrefix = oldPath + path.sep;
-        const newPathPrefix = newPath + path.sep;
-        for (const filePath in fileTags) {
-          if (filePath.startsWith(oldPathPrefix)) {
-            const relativePath = filePath.substring(oldPathPrefix.length);
-            const updatedPath = path.join(newPathPrefix, relativePath);
-            fileTags[updatedPath] = fileTags[filePath];
-            delete fileTags[filePath];
-            changed = true;
+          for (const key of Object.keys(fileTags)) {
+            const keyNorm = normalizePathKey(key);
+            if (keyNorm === oldNorm) {
+              fileTags[newPath] = fileTags[key];
+              if (key !== newPath) delete fileTags[key];
+              changed = true;
+            } else if (keyNorm.startsWith(oldNormPrefix)) {
+              const relPath = path.normalize(key).substring(normOldLen + 1);
+              const updatedPath = path.join(newPath, relPath);
+              fileTags[updatedPath] = fileTags[key];
+              delete fileTags[key];
+              changed = true;
+            }
           }
         }
-      }
-
-      if (changed) {
-        await fs.writeFile(fileTagsPath, JSON.stringify(fileTags, null, 2));
-      }
+        return changed;
+      });
     } catch (error) {
       console.error('Error updating tag database after move:', error);
     }
+    // Invalidate thumbnails only for moved old/new paths (not entire directories)
+    const affectedPaths = pathUpdates.flatMap(({ oldPath, newPath }) => [oldPath, newPath]);
+    await deleteThumbnailsForPaths(affectedPaths).catch(() => {});
   }
 
   return successCount;
@@ -1043,26 +1217,6 @@ ipcMain.handle('check-collisions', async (event, { sourcePaths, targetPath }) =>
   return collisions;
 });
 
-ipcMain.on('show-context-menu', (event, filePath) => {
-  const template = [
-    {
-      label: 'Delete to Recycle Bin',
-      click: () => {
-        event.sender.send('context-menu-command', 'delete', filePath);
-      }
-    },
-    { type: 'separator' },
-    {
-      label: 'Show in Explorer',
-      click: () => {
-        shell.showItemInFolder(filePath);
-      }
-    }
-  ];
-  const menu = Menu.buildFromTemplate(template);
-  menu.popup({ window: BrowserWindow.fromWebContents(event.sender) });
-});
-
 const hasSubdirectories = async (dirPath) => {
   try {
     const dir = await fs.opendir(dirPath);
@@ -1070,7 +1224,7 @@ const hasSubdirectories = async (dirPath) => {
     for await (const dirent of dir) {
       if (dirent.isDirectory() && !dirent.name.startsWith('.')) {
         hasSub = true;
-        break; // Found one, no need to continue
+        break;
       }
     }
     return hasSub;
@@ -1079,26 +1233,29 @@ const hasSubdirectories = async (dirPath) => {
   }
 };
 
+const IGNORED_TREE_FOLDERS = new Set([
+  'node_modules', '__pycache__', '$RECYCLE.BIN', 'System Volume Information',
+  '.git', '.vs', '.idea', '.vscode'
+]);
+
 ipcMain.handle('get-subdirectories', async (event, folderPath) => {
   try {
     const dirents = await fs.readdir(folderPath, { withFileTypes: true });
-    // Filter first (Exclude dots, and common junk)
-    const ignoredFolders = new Set(['node_modules', '__pycache__', '$RECYCLE.BIN', 'System Volume Information', '.git', '.vs', '.idea', '.vscode']);
     const folders = dirents.filter(dirent =>
       dirent.isDirectory() &&
       !dirent.name.startsWith('.') &&
-      !ignoredFolders.has(dirent.name)
+      !IGNORED_TREE_FOLDERS.has(dirent.name)
     );
 
-    // Then check each for children (parallel)
-    const result = await Promise.all(folders.map(async (dirent) => {
+    // Check children with bounded concurrency to prevent EMFILE on huge folder trees
+    const result = await mapWithConcurrency(folders, 16, async (dirent) => {
       const fullPath = path.join(folderPath, dirent.name);
       return {
         name: dirent.name,
         path: fullPath,
         hasChildren: await hasSubdirectories(fullPath)
       };
-    }));
+    });
 
     return result;
   } catch (error) {
@@ -1112,50 +1269,62 @@ ipcMain.handle('check-has-subdirectories', async (event, folderPath) => {
 });
 
 ipcMain.handle('search-folders', async (event, { roots, query }) => {
-  const ignoredFolders = new Set(['node_modules', '__pycache__', '$RECYCLE.BIN', 'System Volume Information', '.git', '.vs', '.idea', '.vscode']);
+  const MAX_RESULTS = 200;
+  const MAX_DEPTH = 10;
   const results = [];
-  const queryLower = query.toLowerCase();
-  
-  const searchDir = async (dirPath, currentDepth) => {
-    if (currentDepth > 10) return;
-    try {
-      const dirents = await fs.readdir(dirPath, { withFileTypes: true });
-      for (const dirent of dirents) {
-        if (dirent.isDirectory() && !dirent.name.startsWith('.') && !ignoredFolders.has(dirent.name)) {
-          const fullPath = path.join(dirPath, dirent.name);
-          if (dirent.name.toLowerCase().includes(queryLower)) {
-            // Found a match
-            results.push({ name: dirent.name, path: fullPath, hasChildren: null });
-          }
-          await searchDir(fullPath, currentDepth + 1);
-        }
-      }
-    } catch (e) {
-      // ignore access errors
-    }
-  };
+  const seenPaths = new Set();
+  const visitedDirs = new Set();
+  const queryLower = (query || '').toLowerCase();
+  if (!queryLower || !Array.isArray(roots) || roots.length === 0) return [];
 
-  await Promise.all(roots.map(root => searchDir(root, 0)));
-  
-  // Also check if the roots themselves match
+  const queue = [];
   for (const root of roots) {
+    const normRoot = normalizePathKey(root);
+    if (visitedDirs.has(normRoot)) continue;
+    visitedDirs.add(normRoot);
+
     const rootName = path.basename(root);
-    if (rootName.toLowerCase().includes(queryLower)) {
+    if (rootName.toLowerCase().includes(queryLower) && !seenPaths.has(normRoot)) {
+      seenPaths.add(normRoot);
       results.push({ name: rootName, path: root, hasChildren: null });
     }
+    queue.push({ dir: root, depth: 0 });
   }
 
-  const uniqueResults = [];
-  const seenPaths = new Set();
-  for (const r of results) {
-    if (!seenPaths.has(r.path)) {
-      seenPaths.add(r.path);
-      uniqueResults.push(r);
-    }
+  let head = 0;
+  while (head < queue.length && results.length < MAX_RESULTS) {
+    const batch = queue.slice(head, head + 16);
+    head += batch.length;
+
+    await Promise.all(batch.map(async ({ dir: dirPath, depth }) => {
+      if (depth > MAX_DEPTH || results.length >= MAX_RESULTS) return;
+      try {
+        const dirents = await fs.readdir(dirPath, { withFileTypes: true });
+        for (const dirent of dirents) {
+          if (results.length >= MAX_RESULTS) break;
+          if (dirent.isDirectory() && !dirent.name.startsWith('.') && !IGNORED_TREE_FOLDERS.has(dirent.name)) {
+            const fullPath = path.join(dirPath, dirent.name);
+            const normKey = normalizePathKey(fullPath);
+            if (visitedDirs.has(normKey)) continue;
+            visitedDirs.add(normKey);
+
+            if (dirent.name.toLowerCase().includes(queryLower) && !seenPaths.has(normKey)) {
+              seenPaths.add(normKey);
+              results.push({ name: dirent.name, path: fullPath, hasChildren: null });
+            }
+            if (depth + 1 <= MAX_DEPTH) {
+              queue.push({ dir: fullPath, depth: depth + 1 });
+            }
+          }
+        }
+      } catch {
+        // Ignore access errors
+      }
+    }));
   }
-  
-  uniqueResults.sort((a, b) => a.name.localeCompare(b.name));
-  return uniqueResults;
+
+  results.sort((a, b) => a.name.localeCompare(b.name));
+  return results;
 });
 
 const favoritesPath = path.join(app.getPath('userData'), 'folders.json');
@@ -1282,21 +1451,9 @@ ipcMain.handle('crop-image', async (event, { imagePath, cropData }) => {
     await fs.rename(tempPath, finalPath);
 
     if (cropData.overwrite) {
-      try {
-        // Invalidate thumbnail cache for the overwritten file
-        const cacheDir = path.join(app.getPath('userData'), 'thumbnails');
-        const hash = crypto.createHash('md5').update(finalPath).digest('hex');
-
-        // Delete all sizes for this hash
-        const files = await fs.readdir(cacheDir);
-        for (const file of files) {
-          if (file.startsWith(hash)) {
-            await fs.unlink(path.join(cacheDir, file));
-          }
-        }
-      } catch (e) {
+      await deleteThumbnailsForPaths([finalPath]).catch((e) => {
         console.error('Failed to cleanup thumbnail cache for cropped image:', e);
-      }
+      });
     }
 
     return { success: true, path: finalPath, timestamp: Date.now() };
@@ -1340,18 +1497,9 @@ ipcMain.handle('save-edited-image', async (event, { imagePath, dataUrl, overwrit
     await fs.rename(tempPath, finalPath);
 
     if (overwrite) {
-      try {
-        const cacheDir = path.join(app.getPath('userData'), 'thumbnails');
-        const hash = crypto.createHash('md5').update(finalPath).digest('hex');
-        const files = await fs.readdir(cacheDir);
-        for (const file of files) {
-          if (file.startsWith(hash)) {
-            await fs.unlink(path.join(cacheDir, file));
-          }
-        }
-      } catch (e) {
+      await deleteThumbnailsForPaths([finalPath]).catch((e) => {
         console.error('Failed to cleanup thumbnail cache for edited image:', e);
-      }
+      });
     }
 
     return { success: true, path: finalPath, timestamp: Date.now() };
@@ -1532,31 +1680,22 @@ ipcMain.handle('delete-tag', async (event, tagName) => {
     const newTags = tags.filter(t => t.name !== tagName);
     await fs.writeFile(tagsPath, JSON.stringify(newTags, null, 2));
 
-    // 2. Remove tag from all files in file_tags.json
-    const fileTagsPath = path.join(app.getPath('userData'), 'file_tags.json');
+    // 2. Remove tag from all files in file_tags.json via serialized store
     try {
-      let fileTags = {};
-      try {
-        const ftData = await fs.readFile(fileTagsPath, 'utf-8');
-        fileTags = JSON.parse(ftData);
-      } catch (e) { }
-
-      let changed = false;
-      for (const filePath in fileTags) {
-        const tagList = fileTags[filePath];
-        if (Array.isArray(tagList) && tagList.includes(tagName)) {
-          fileTags[filePath] = tagList.filter(t => t !== tagName);
-          // Remove file entry if it has no tags left
-          if (fileTags[filePath].length === 0) {
-            delete fileTags[filePath];
+      await mutateFileTagsStore((fileTags) => {
+        let changed = false;
+        for (const filePath in fileTags) {
+          const tagList = fileTags[filePath];
+          if (Array.isArray(tagList) && tagList.includes(tagName)) {
+            fileTags[filePath] = tagList.filter(t => t !== tagName);
+            if (fileTags[filePath].length === 0) {
+              delete fileTags[filePath];
+            }
+            changed = true;
           }
-          changed = true;
         }
-      }
-
-      if (changed) {
-        await fs.writeFile(fileTagsPath, JSON.stringify(fileTags, null, 2));
-      }
+        return changed;
+      });
     } catch (error) {
       console.error('Error cleaning up file tags:', error);
     }
@@ -1592,26 +1731,18 @@ ipcMain.handle('rename-tag', async (event, { oldName, newName }) => {
     tags[tagIndex].name = newName;
     await fs.writeFile(tagsPath, JSON.stringify(tags, null, 2));
 
-    // 2. Update file associations
-    let fileTags = {};
-    let changed = false;
-    try {
-      const ftData = await fs.readFile(fileTagsPath, 'utf-8');
-      fileTags = JSON.parse(ftData);
-    } catch (e) { }
-
-    for (const filePath in fileTags) {
-      const fileTagList = fileTags[filePath];
-      if (fileTagList.includes(oldName)) {
-        // Replace oldName with newName
-        fileTags[filePath] = fileTagList.map(t => t === oldName ? newName : t);
-        changed = true;
+    // 2. Update file associations via serialized store
+    await mutateFileTagsStore((fileTags) => {
+      let changed = false;
+      for (const filePath in fileTags) {
+        const fileTagList = fileTags[filePath];
+        if (Array.isArray(fileTagList) && fileTagList.includes(oldName)) {
+          fileTags[filePath] = fileTagList.map(t => t === oldName ? newName : t);
+          changed = true;
+        }
       }
-    }
-
-    if (changed) {
-      await fs.writeFile(fileTagsPath, JSON.stringify(fileTags, null, 2));
-    }
+      return changed;
+    });
 
     return tags;
   } catch (error) {
@@ -1620,31 +1751,22 @@ ipcMain.handle('rename-tag', async (event, { oldName, newName }) => {
   }
 });
 
-const fileTagsPath = path.join(app.getPath('userData'), 'file_tags.json');
-
 ipcMain.handle('add-files-to-tag', async (event, { files, tagName }) => {
   try {
     if (!files || !Array.isArray(files)) return false;
 
-    let fileTags = {};
-    try {
-      const data = await fs.readFile(fileTagsPath, 'utf-8');
-      fileTags = JSON.parse(data);
-    } catch (e) { }
-
-    let changed = false;
-    for (const filePath of files) {
-      if (!filePath) continue; // Skip empty/undefined
-      if (!fileTags[filePath]) fileTags[filePath] = [];
-      if (!fileTags[filePath].includes(tagName)) {
-        fileTags[filePath].push(tagName);
-        changed = true;
+    await mutateFileTagsStore((fileTags) => {
+      let changed = false;
+      for (const filePath of files) {
+        if (!filePath) continue;
+        if (!fileTags[filePath]) fileTags[filePath] = [];
+        if (!fileTags[filePath].includes(tagName)) {
+          fileTags[filePath].push(tagName);
+          changed = true;
+        }
       }
-    }
-
-    if (changed) {
-      await fs.writeFile(fileTagsPath, JSON.stringify(fileTags, null, 2));
-    }
+      return changed;
+    });
     return true;
   } catch (error) {
     console.error('Error adding files to tag:', error);
@@ -1654,24 +1776,19 @@ ipcMain.handle('add-files-to-tag', async (event, { files, tagName }) => {
 
 ipcMain.handle('remove-files-from-tag', async (event, { files, tagName }) => {
   try {
-    let fileTags = {};
-    try {
-      const data = await fs.readFile(fileTagsPath, 'utf-8');
-      fileTags = JSON.parse(data);
-    } catch (e) { return true; }
+    if (!files || !Array.isArray(files)) return true;
 
-    let changed = false;
-    for (const filePath of files) {
-      if (fileTags[filePath]) {
-        fileTags[filePath] = fileTags[filePath].filter(t => t !== tagName);
-        if (fileTags[filePath].length === 0) delete fileTags[filePath];
-        changed = true;
+    await mutateFileTagsStore((fileTags) => {
+      let changed = false;
+      for (const filePath of files) {
+        if (fileTags[filePath]) {
+          fileTags[filePath] = fileTags[filePath].filter(t => t !== tagName);
+          if (fileTags[filePath].length === 0) delete fileTags[filePath];
+          changed = true;
+        }
       }
-    }
-
-    if (changed) {
-      await fs.writeFile(fileTagsPath, JSON.stringify(fileTags, null, 2));
-    }
+      return changed;
+    });
     return true;
   } catch (error) {
     console.error('Error removing files from tag:', error);
@@ -1681,51 +1798,41 @@ ipcMain.handle('remove-files-from-tag', async (event, { files, tagName }) => {
 
 ipcMain.handle('get-files-by-tag', async (event, { tagNames, mode }) => {
   try {
-    let fileTags = {};
-    try {
-      const data = await fs.readFile(fileTagsPath, 'utf-8');
-      fileTags = JSON.parse(data);
-    } catch (e) { return []; }
+    const fileTags = await getFileTagsStore();
 
-    // Normalize to array
     const tagsToFind = Array.isArray(tagNames) ? tagNames : [tagNames];
     if (tagsToFind.length === 0) return [];
 
-    // Default mode = union
     const filterMode = mode || 'union';
+    const candidatePaths = [];
 
-    const matchingFiles = [];
     for (const [filePath, tags] of Object.entries(fileTags)) {
-      // Guard against bad data
-      if (!filePath || filePath === 'undefined' || filePath === 'null') continue;
+      if (!filePath || filePath === 'undefined' || filePath === 'null' || !Array.isArray(tags)) continue;
 
-      let match = false;
-      if (filterMode === 'intersection') {
-        // AND Logic: File must have ALL tags
-        match = tagsToFind.every(t => tags.includes(t));
-      } else {
-        // OR Logic: File has AT LEAST ONE tag
-        match = tags.some(t => tagsToFind.includes(t));
-      }
+      const match = filterMode === 'intersection'
+        ? tagsToFind.every(t => tags.includes(t))
+        : tags.some(t => tagsToFind.includes(t));
 
-      if (match) {
-        // Check if file actually exists before including it
-        try {
-          await fs.access(filePath);
-          const name = path.basename(filePath);
-          matchingFiles.push({
-            name,
-            path: filePath,
-            url: `media://local/${filePath.replace(/\\/g, '/')}`
-          });
-        } catch (e) {
-          // File doesn't exist, skip it
-          // Optionally clean up the stale entry (but we'll do this separately to avoid slowing down queries)
-          console.warn(`File in tags database no longer exists: ${filePath}`);
-        }
-      }
+      if (match) candidatePaths.push(filePath);
     }
-    return matchingFiles;
+
+    const statResults = await mapWithConcurrency(candidatePaths, 32, async (filePath) => {
+      try {
+        const stats = await fs.stat(filePath);
+        if (!stats.isFile()) return null;
+        return {
+          name: path.basename(filePath),
+          path: filePath,
+          url: toMediaUrl(filePath),
+          size: stats.size,
+          mtimeMs: stats.mtimeMs
+        };
+      } catch {
+        return null;
+      }
+    });
+
+    return statResults.filter(Boolean);
   } catch (error) {
     console.error('Error getting files by tag:', error);
     return [];
@@ -1734,19 +1841,10 @@ ipcMain.handle('get-files-by-tag', async (event, { tagNames, mode }) => {
 
 ipcMain.handle('get-tags-for-files', async (event, filePaths) => {
   try {
-    let fileTags = {};
-    try {
-      const data = await fs.readFile(fileTagsPath, 'utf-8');
-      fileTags = JSON.parse(data);
-    } catch (e) { return {}; }
-
+    const fileTags = await getFileTagsStore();
     const result = {};
     for (const filePath of filePaths) {
-      if (fileTags[filePath]) {
-        result[filePath] = fileTags[filePath];
-      } else {
-        result[filePath] = [];
-      }
+      result[filePath] = fileTags[filePath] || [];
     }
     return result;
   } catch (error) {
@@ -1849,6 +1947,7 @@ ipcMain.handle('read-clipboard', async () => {
 
 ipcMain.handle('read-image-metadata', async (event, filePath) => {
   try {
+    if (!filePath || path.extname(filePath).toLowerCase() !== '.png') return {};
     const buffer = await fs.readFile(filePath);
 
     // Simple PNG Text Chunk Reader
@@ -1879,29 +1978,6 @@ ipcMain.handle('read-image-metadata', async (event, filePath) => {
           if (keyword === 'parameters') result.parameters = text;
           if (keyword === 'prompt') result.prompt = text;
           if (keyword === 'workflow') result.workflow = text;
-        }
-      } else if (type === 'iTXt') {
-        // Keyword(utf8) + 0 + CompFlag + CompMethod + LangTag + 0 + TransKeyword + 0 + Text(utf8)
-        // Simply searching for keyword usually works for these standard keys
-        let idx = 0;
-        let nullsFound = 0;
-        let keywordEnd = -1;
-        // Find first null
-        for (let i = 0; i < length; i++) {
-          if (buffer[offset + i] === 0) {
-            keywordEnd = i;
-            break;
-          }
-        }
-        if (keywordEnd !== -1) {
-          const keyword = buffer.toString('utf8', offset, offset + keywordEnd);
-          // Skip headers to find text
-          // Structure is tricky to parse perfectly without strict spec adherence, 
-          // but usually text is at the end. 
-          // Let's rely on tEXt for ComfyUI which is standard. 
-          // Only some tools use iTXt.
-          // If we really need iTXt, we implement heavier parsing. 
-          // For now, most Comfy/A1111 use tEXt.
         }
       }
 
@@ -1983,23 +2059,45 @@ ipcMain.handle('read-image-metadata', async (event, filePath) => {
   }
 });
 
-// --- Optimized Thumbnail System with Queue & Deduping ---
+ipcMain.handle('get-image-dimensions', async (event, filePath) => {
+  if (!filePath || !sharp) return null;
+  try {
+    const meta = await sharp(filePath, { failOn: 'none' }).metadata();
+    if (!meta || !meta.width || !meta.height) return null;
+    // Account for EXIF orientation 5-8 which swaps width/height
+    const rotated = meta.orientation && meta.orientation >= 5 && meta.orientation <= 8;
+    return {
+      width: rotated ? meta.height : meta.width,
+      height: rotated ? meta.width : meta.height
+    };
+  } catch {
+    return null;
+  }
+});
+
+// --- Viewport-First (LIFO) Streaming Thumbnail System with Cancellation & Deduping ---
 const thumbnailQueue = [];
-const activeThumbnailRequests = new Map(); // path -> Promise
-const MAX_CONCURRENT_THUMBNAILS = 4; // Adjust based on CPU cores
+const activeThumbnailRequests = new Map(); // requestKey -> Promise
+const MAX_CONCURRENT_THUMBNAILS = 4;
+const MAX_QUEUED_THUMBNAILS = 200;
 let servingThumbnails = 0;
 
 async function processThumbnailQueue() {
   if (servingThumbnails >= MAX_CONCURRENT_THUMBNAILS || thumbnailQueue.length === 0) return;
 
   servingThumbnails++;
-  const { filePath, size, resolve, reject } = thumbnailQueue.shift();
+  // LIFO: always prioritize the most recently scrolled-in viewport items
+  const task = thumbnailQueue.pop();
+  if (!task) {
+    servingThumbnails--;
+    return;
+  }
 
   try {
-    const result = await generateThumbnailInternal(filePath, size);
-    resolve(result);
+    const result = await generateThumbnailInternal(task.filePath, task.size);
+    task.resolve(result);
   } catch (err) {
-    reject(err);
+    task.reject(err);
   } finally {
     servingThumbnails--;
     processThumbnailQueue();
@@ -2007,53 +2105,72 @@ async function processThumbnailQueue() {
 }
 
 async function generateThumbnailInternal(filePath, size = 600) {
-  const cacheDir = path.join(app.getPath('userData'), 'thumbnails');
-  try { await fs.access(cacheDir); } catch { await fs.mkdir(cacheDir, { recursive: true }); }
-
+  const cacheDir = await ensureThumbnailCacheDir();
   const hash = crypto.createHash('md5').update(filePath).digest('hex');
   const cachePath = path.join(cacheDir, `${hash}_${size}.jpg`);
 
   try {
-    await fs.access(cachePath);
     const [sourceStats, cacheStats] = await Promise.all([fs.stat(filePath), fs.stat(cachePath)]);
-    if (sourceStats.mtime <= cacheStats.mtime) {
-      return `media://local/${cachePath.replace(/\\/g, '/')}`;
+    if (sourceStats.mtimeMs <= cacheStats.mtimeMs) {
+      return toMediaUrl(cachePath);
     }
   } catch { }
 
-  // Atomic write to avoid black thumbnails/partial reads
-  const tmpPath = `${cachePath}.tmp`;
+  // Atomic streaming write directly from file path (no full-file Buffer copy in Node heap)
+  const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
   try {
-    const fileBuffer = await fs.readFile(filePath);
-    await sharp(fileBuffer)
-      .resize(size, size, { fit: 'outside', rotate: true, withoutEnlargement: true })
+    await sharp(filePath, { failOn: 'none', sequentialRead: true })
+      .rotate() // Correctly apply EXIF auto-orientation
+      .resize(size, size, { fit: 'outside', withoutEnlargement: true })
       .jpeg({ quality: 85 })
       .toFile(tmpPath);
   } catch (error) {
-    if (cachePath) await fs.unlink(tmpPath).catch(() => {});
+    await fs.unlink(tmpPath).catch(() => {});
     throw error;
   }
   await fs.rename(tmpPath, cachePath);
 
-  return `media://local/${cachePath.replace(/\\/g, '/')}`;
+  return toMediaUrl(cachePath);
 }
 
 ipcMain.handle('get-thumbnail', async (event, filePath, size = 600) => {
   const ext = path.extname(filePath).toLowerCase();
   if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) {
-    return `media://local/${filePath.replace(/\\/g, '/')}`;
+    return toMediaUrl(filePath);
   }
 
-  if (!sharp) return `media://local/${filePath.replace(/\\/g, '/')}`;
+  // 3D models are rendered offscreen in the renderer and persisted into the shared thumbnail cache
+  if (['.glb', '.gltf'].includes(ext)) {
+    const cacheDir = getThumbnailCacheDir();
+    const hash = crypto.createHash('md5').update(filePath).digest('hex');
+    const cachePath = path.join(cacheDir, `${hash}_${size}.jpg`);
+    try {
+      const [sourceStats, cacheStats] = await Promise.all([fs.stat(filePath), fs.stat(cachePath)]);
+      if (sourceStats.mtimeMs <= cacheStats.mtimeMs) {
+        return toMediaUrl(cachePath);
+      }
+    } catch { }
+    return null;
+  }
+
+  if (!sharp) return toMediaUrl(filePath);
 
   const requestKey = `${filePath}_${size}`;
-  // Deduping: If already processing this file+size, return the existing promise
   if (activeThumbnailRequests.has(requestKey)) {
     return activeThumbnailRequests.get(requestKey);
   }
 
+  // Bound queue length so extreme scroll bursts never accumulate unbounded stale tasks
+  while (thumbnailQueue.length >= MAX_QUEUED_THUMBNAILS) {
+    const evicted = thumbnailQueue.shift();
+    if (evicted) {
+      activeThumbnailRequests.delete(evicted.requestKey);
+      evicted.resolve(null);
+    }
+  }
+
   const promise = new Promise((resolve, reject) => {
-    thumbnailQueue.push({ filePath, size, resolve, reject });
+    thumbnailQueue.push({ requestKey, filePath, size, resolve, reject });
     processThumbnailQueue();
   }).finally(() => {
     activeThumbnailRequests.delete(requestKey);
@@ -2062,28 +2179,79 @@ ipcMain.handle('get-thumbnail', async (event, filePath, size = 600) => {
   activeThumbnailRequests.set(requestKey, promise);
   return promise;
 });
+
+ipcMain.handle('cancel-thumbnails', (event, filePaths) => {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return 0;
+  const cancelSet = new Set(filePaths);
+  let cancelled = 0;
+  for (let i = thumbnailQueue.length - 1; i >= 0; i--) {
+    if (cancelSet.has(thumbnailQueue[i].filePath)) {
+      const [task] = thumbnailQueue.splice(i, 1);
+      activeThumbnailRequests.delete(task.requestKey);
+      task.resolve(null);
+      cancelled++;
+    }
+  }
+  return cancelled;
+});
+
+ipcMain.handle('save-thumbnail-cache', async (event, { filePath, size = 600, dataUrl }) => {
+  if (!filePath || typeof dataUrl !== 'string') return null;
+  try {
+    const match = dataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/i);
+    if (!match) return null;
+
+    const cacheDir = await ensureThumbnailCacheDir();
+    const hash = crypto.createHash('md5').update(filePath).digest('hex');
+    const cachePath = path.join(cacheDir, `${hash}_${size}.jpg`);
+    const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+
+    const buffer = Buffer.from(match[2], 'base64');
+    await fs.writeFile(tmpPath, buffer);
+    await fs.rename(tmpPath, cachePath);
+
+    return toMediaUrl(cachePath);
+  } catch (error) {
+    console.error('Failed to save thumbnail cache:', error);
+    return null;
+  }
+});
+
+ipcMain.handle('clear-thumbnail-cache', async () => {
+  const cacheDir = getThumbnailCacheDir();
+  try {
+    // Drain any queued thumbnail tasks
+    while (thumbnailQueue.length > 0) {
+      const task = thumbnailQueue.pop();
+      activeThumbnailRequests.delete(task.requestKey);
+      task.resolve(null);
+    }
+    await fs.rm(cacheDir, { recursive: true, force: true });
+    thumbnailCacheDirReady = false;
+    await ensureThumbnailCacheDir();
+    return { success: true };
+  } catch (error) {
+    console.error('Failed to clear thumbnail cache:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('invalidate-thumbnails', async (event, filePaths) => {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return { success: true, count: 0 };
+  try {
+    const count = await deleteThumbnailsForPaths(filePaths);
+    return { success: true, count };
+  } catch (error) {
+    console.error('Failed to invalidate thumbnails:', error);
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle('clear-thumbnails-for-folder', async (event, folderPath) => {
-  const cacheDir = path.join(app.getPath('userData'), 'thumbnails');
   try {
     const dirents = await fs.readdir(folderPath, { withFileTypes: true });
     const files = dirents.filter(d => d.isFile()).map(d => path.join(folderPath, d.name));
-
-    // Read cache directory once instead of per-file
-    let cacheFiles = [];
-    try { cacheFiles = await fs.readdir(cacheDir); } catch (e) { }
-
-    let deletedCount = 0;
-    for (const filePath of files) {
-      const hash = crypto.createHash('md5').update(filePath).digest('hex');
-      for (const cacheFile of cacheFiles) {
-        if (cacheFile.startsWith(hash)) {
-          try {
-            await fs.unlink(path.join(cacheDir, cacheFile));
-            deletedCount++;
-          } catch (e) { }
-        }
-      }
-    }
+    const deletedCount = await deleteThumbnailsForPaths(files);
     return { success: true, count: deletedCount };
   } catch (error) {
     console.error('Failed to clear thumbnails for folder:', error);
@@ -2174,20 +2342,21 @@ ipcMain.handle('import-settings', async () => {
       await fs.writeFile(tagsPath, JSON.stringify(Array.from(tagMap.values()), null, 2));
     }
 
-    // Import File-Tag Associations
+    // Import File-Tag Associations via serialized store so in-memory cache stays in sync
     if (importData.fileTags && typeof importData.fileTags === 'object') {
-      let currentFileTags = {};
-      try { currentFileTags = JSON.parse(await fs.readFile(fileTagsPath, 'utf8')); } catch (e) { }
-
-      const mergedFileTags = { ...currentFileTags };
-      for (const [fPath, tags] of Object.entries(importData.fileTags)) {
-        if (mergedFileTags[fPath]) {
-          mergedFileTags[fPath] = Array.from(new Set([...mergedFileTags[fPath], ...tags]));
-        } else {
-          mergedFileTags[fPath] = tags;
+      await mutateFileTagsStore((fileTags) => {
+        let changed = false;
+        for (const [fPath, tags] of Object.entries(importData.fileTags)) {
+          if (!Array.isArray(tags)) continue;
+          if (fileTags[fPath]) {
+            fileTags[fPath] = Array.from(new Set([...fileTags[fPath], ...tags]));
+          } else {
+            fileTags[fPath] = [...tags];
+          }
+          changed = true;
         }
-      }
-      await fs.writeFile(fileTagsPath, JSON.stringify(mergedFileTags, null, 2));
+        return changed;
+      });
     }
 
     // Import Folders (Favorites)

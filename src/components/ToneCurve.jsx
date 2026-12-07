@@ -1,22 +1,32 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { createCurveLUT } from '../utils/curveSpline';
+
+const DEFAULT_POINTS = [{ x: 0, y: 0 }, { x: 255, y: 255 }];
 
 const ToneCurve = ({ value, onChange, onReset }) => {
     const svgRef = useRef(null);
     const [draggingIdx, setDraggingIdx] = useState(null);
-    
-    // Default fallback
-    const points = Array.isArray(value) && value.length >= 2 ? value : [{x: 0, y: 0}, {x: 255, y: 255}];
-    
-    // Sort points visually (they should be naturally sorted, but just in case)
-    const sortedPoints = [...points].sort((a, b) => a.x - b.x);
 
-    // Create LUT for drawing the path
-    const lut = createCurveLUT(sortedPoints);
-    let pathData = `M 0 ${255 - lut[0]}`;
-    for (let x = 1; x <= 255; x++) {
-        pathData += ` L ${x} ${255 - lut[x]}`;
-    }
+    const sortedPoints = useMemo(() => {
+        const pts = Array.isArray(value) && value.length >= 2 ? value : DEFAULT_POINTS;
+        return [...pts].sort((a, b) => a.x - b.x);
+    }, [value]);
+
+    const sortedPointsRef = useRef(sortedPoints);
+    const onChangeRef = useRef(onChange);
+    useEffect(() => {
+        sortedPointsRef.current = sortedPoints;
+        onChangeRef.current = onChange;
+    }, [sortedPoints, onChange]);
+
+    const pathData = useMemo(() => {
+        const lut = createCurveLUT(sortedPoints);
+        let d = `M 0 ${255 - lut[0]}`;
+        for (let x = 1; x <= 255; x++) {
+            d += ` L ${x} ${255 - lut[x]}`;
+        }
+        return d;
+    }, [sortedPoints]);
 
     const getMouseCoords = (e) => {
         const rect = svgRef.current.getBoundingClientRect();
@@ -31,80 +41,80 @@ const ToneCurve = ({ value, onChange, onReset }) => {
     };
 
     const handleSvgPointerDown = (e) => {
-        // Add new point
         const { x, y } = getMouseCoords(e);
+        // Prevent duplicate x points: grab nearby existing point instead of inserting duplicate x
+        const existingIdx = sortedPoints.findIndex((p) => Math.abs(p.x - x) <= 2);
+        if (existingIdx !== -1) {
+            setDraggingIdx(existingIdx);
+            return;
+        }
+
         const newPoints = [...sortedPoints, { x, y }].sort((a, b) => a.x - b.x);
         onChange(newPoints);
-        
-        // Setup dragging for new point
-        const newIndex = newPoints.findIndex(p => p.x === x && p.y === y);
+
+        const newIndex = newPoints.findIndex((p) => p.x === x && p.y === y);
         setDraggingIdx(newIndex);
     };
 
     useEffect(() => {
+        if (draggingIdx === null) return;
+
         const handlePointerMove = (e) => {
-            if (draggingIdx === null) return;
+            if (!svgRef.current) return;
             const { x, y } = getMouseCoords(e);
-            
-            const newPoints = [...sortedPoints];
-            
-            // Boundary lock for first and last
+            const current = sortedPointsRef.current;
+            const newPoints = [...current];
+
             if (draggingIdx === 0) {
                 newPoints[0] = { x: 0, y };
-            } else if (draggingIdx === sortedPoints.length - 1) {
-                newPoints[sortedPoints.length - 1] = { x: 255, y };
+            } else if (draggingIdx === current.length - 1) {
+                newPoints[current.length - 1] = { x: 255, y };
             } else {
-                // Determine bounds
                 const minX = newPoints[draggingIdx - 1].x + 1;
                 const maxX = newPoints[draggingIdx + 1].x - 1;
-                
-                // If dragging way out vertically/horizontally, delete point
                 const rect = svgRef.current.getBoundingClientRect();
-                const outOfBounds = e.clientX < rect.left - 20 || e.clientX > rect.right + 20 ||
-                                    e.clientY < rect.top - 20 || e.clientY > rect.bottom + 20;
+                const outOfBounds =
+                    e.clientX < rect.left - 20 || e.clientX > rect.right + 20 ||
+                    e.clientY < rect.top - 20 || e.clientY > rect.bottom + 20;
 
                 if (outOfBounds && newPoints.length > 2) {
                     newPoints.splice(draggingIdx, 1);
                     setDraggingIdx(null);
                 } else {
-                    newPoints[draggingIdx] = { 
-                        x: Math.max(minX, Math.min(maxX, x)), 
-                        y 
+                    newPoints[draggingIdx] = {
+                        x: Math.max(minX, Math.min(maxX, x)),
+                        y
                     };
                 }
             }
-            onChange(newPoints);
+            onChangeRef.current(newPoints);
         };
 
         const handlePointerUp = () => {
             setDraggingIdx(null);
         };
 
-        if (draggingIdx !== null) {
-            window.addEventListener('pointermove', handlePointerMove);
-            window.addEventListener('pointerup', handlePointerUp);
-        }
-
+        window.addEventListener('pointermove', handlePointerMove);
+        window.addEventListener('pointerup', handlePointerUp);
         return () => {
             window.removeEventListener('pointermove', handlePointerMove);
             window.removeEventListener('pointerup', handlePointerUp);
         };
-    }, [draggingIdx, sortedPoints, onChange]);
+    }, [draggingIdx]);
 
     return (
         <div className="flex flex-col gap-2">
             <div className="flex justify-between items-center mb-1">
                 <span className="text-gray-400 text-xs font-medium">Tone Curve</span>
-                <button 
+                <button
                     onClick={onReset}
                     className="text-[10px] text-gray-500 hover:text-blue-400 transition-colors"
                 >
                     Reset Curve
                 </button>
             </div>
-            
+
             <div className="relative w-full aspect-square bg-neutral-900 border border-neutral-700 rounded-md overflow-hidden select-none">
-                {/* Background Grid */}
                 <svg className="absolute inset-0 w-full h-full pointer-events-none opacity-20" viewBox="0 0 4 4">
                     <line x1="1" y1="0" x2="1" y2="4" stroke="currentColor" strokeWidth="0.05" />
                     <line x1="2" y1="0" x2="2" y2="4" stroke="currentColor" strokeWidth="0.05" />
@@ -113,32 +123,29 @@ const ToneCurve = ({ value, onChange, onReset }) => {
                     <line x1="0" y1="2" x2="4" y2="2" stroke="currentColor" strokeWidth="0.05" />
                     <line x1="0" y1="3" x2="4" y2="3" stroke="currentColor" strokeWidth="0.05" />
                 </svg>
-                
-                {/* Diagonal Reference */}
+
                 <svg className="absolute inset-0 w-full h-full pointer-events-none opacity-20" viewBox="0 0 255 255">
                     <line x1="0" y1="255" x2="255" y2="0" stroke="currentColor" strokeWidth="1" />
                 </svg>
 
-                <svg 
+                <svg
                     ref={svgRef}
-                    className="absolute inset-0 w-full h-full cursor-crosshair overflow-visible touch-none" 
+                    className="absolute inset-0 w-full h-full cursor-crosshair overflow-visible touch-none"
                     viewBox="0 0 255 255"
                     onPointerDown={handleSvgPointerDown}
                 >
-                    {/* Curve Path */}
-                    <path 
-                        d={pathData} 
-                        fill="none" 
-                        stroke="#3b82f6" 
+                    <path
+                        d={pathData}
+                        fill="none"
+                        stroke="#3b82f6"
                         strokeWidth="2"
                         vectorEffect="non-scaling-stroke"
                         className="pointer-events-none"
                     />
 
-                    {/* Nodes */}
                     {sortedPoints.map((p, idx) => (
-                        <g 
-                            key={idx} 
+                        <g
+                            key={idx}
                             transform={`translate(${p.x}, ${255 - p.y})`}
                             onPointerDown={(e) => handlePointerDown(e, idx)}
                             className="cursor-move"
@@ -151,12 +158,10 @@ const ToneCurve = ({ value, onChange, onReset }) => {
                                 }
                             }}
                         >
-                            {/* Hitbox */}
                             <circle r="12" fill="transparent" />
-                            {/* Visual Point */}
-                            <circle 
-                                r="4" 
-                                fill={draggingIdx === idx ? "#60a5fa" : "#3b82f6"} 
+                            <circle
+                                r="4"
+                                fill={draggingIdx === idx ? '#60a5fa' : '#3b82f6'}
                                 stroke="#171717"
                                 strokeWidth="1.5"
                                 vectorEffect="non-scaling-stroke"

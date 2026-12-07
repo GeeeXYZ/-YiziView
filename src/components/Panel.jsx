@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Copy, Check, Crosshair, Layers, ChevronLeft } from 'lucide-react';
 import Sidebar from './Sidebar';
 import ImageGrid from './ImageGrid';
@@ -7,6 +7,7 @@ import BottomPanel from './BottomPanel';
 import SortControl from './SortControl';
 import { FileSystem } from '@/managers/FileSystem';
 import { useTranslation } from '../hooks/useTranslation';
+import { isVirtualViewPath } from '../hooks/usePanelState';
 
 const CopyButton = ({ path }) => {
     const [copied, setCopied] = useState(false);
@@ -27,8 +28,7 @@ const CopyButton = ({ path }) => {
 };
 
 /**
- * Panel component - represents a single view panel in split view
- * Each panel can independently browse folders and manage images
+ * Panel component - represents a single view panel in split view.
  */
 const Panel = ({
     panelId,
@@ -38,9 +38,10 @@ const Panel = ({
     setConfirmModal,
     hasCloseButton,
 }) => {
-    const [locateTrigger, setLocateTrigger] = React.useState(0);
-    const [isPanelMaximized, setIsPanelMaximized] = React.useState(false);
-    const [remoteImage, setRemoteImage] = React.useState(null);
+    const [locateTrigger, setLocateTrigger] = useState(0);
+    const [isPanelMaximized, setIsPanelMaximized] = useState(false);
+    const [remoteImage, setRemoteImage] = useState(null);
+    const panelContainerRef = useRef(null);
     const { t } = useTranslation();
 
     const {
@@ -62,29 +63,49 @@ const Panel = ({
         handleImageDoubleClick,
         handleTagSelect,
         handleFolderSelect,
+        refreshCurrentView,
     } = panelState;
 
-    // Handle delete in viewer
+    const isRealFolder = !isVirtualViewPath(currentFolder);
+
+    // Handle delete in viewer (safely skips recursive HeaderCard items)
     const handleViewerDelete = () => {
-        if (viewingIndex === null || !images[viewingIndex]) return;
+        if (viewingIndex === null || !images[viewingIndex] || images[viewingIndex].isHeaderCard) return;
 
         const pathToDelete = images[viewingIndex].path;
 
         const executeDelete = async () => {
             const success = await FileSystem.deleteFile(pathToDelete);
-            if (success) {
-                const newImages = images.filter((_, i) => i !== viewingIndex);
-                setImages(newImages);
+            if (!success) return;
 
-                if (newImages.length === 0) {
-                    setViewingIndex(null);
-                } else {
-                    if (viewingIndex >= newImages.length) {
-                        setViewingIndex(newImages.length - 1);
+            const newImages = images.filter((_, i) => i !== viewingIndex);
+            setImages(newImages);
+
+            // Find nearest non-header item forward, then backward
+            let nextIdx = -1;
+            for (let i = Math.min(viewingIndex, newImages.length - 1); i < newImages.length && i >= 0; i++) {
+                if (!newImages[i].isHeaderCard) {
+                    nextIdx = i;
+                    break;
+                }
+            }
+            if (nextIdx === -1) {
+                for (let i = Math.min(viewingIndex - 1, newImages.length - 1); i >= 0; i--) {
+                    if (!newImages[i].isHeaderCard) {
+                        nextIdx = i;
+                        break;
                     }
                 }
+            }
 
+            if (nextIdx === -1) {
+                setViewingIndex(null);
                 setSelectedIndices(new Set());
+                setLastSelectedIndex(null);
+            } else {
+                setViewingIndex(nextIdx);
+                setSelectedIndices(new Set([nextIdx]));
+                setLastSelectedIndex(nextIdx);
             }
         };
 
@@ -105,20 +126,12 @@ const Panel = ({
         }
     };
 
-    const handleBackgroundClick = (e) => {
-        onActivate();
-        if (e.target.classList.contains('image-grid-container')) {
-            setSelectedIndices(new Set());
-            setLastSelectedIndex(null);
-        }
-    };
-
-    const [sidebarWidth, setSidebarWidth] = React.useState(() => {
+    const [sidebarWidth, setSidebarWidth] = useState(() => {
         const savedWidth = localStorage.getItem(`sidebar_width_${panelId}`);
-        return savedWidth ? parseInt(savedWidth) : 224; // 224px is w-56
+        return savedWidth ? parseInt(savedWidth, 10) : 224;
     });
 
-    const isResizingRef = React.useRef(false);
+    const isResizingRef = useRef(false);
 
     const handleSidebarMouseDown = (e) => {
         e.preventDefault();
@@ -126,19 +139,10 @@ const Panel = ({
         document.body.style.cursor = 'col-resize';
 
         const handleMouseMove = (mouseMoveEvent) => {
-            if (!isResizingRef.current) return;
-            // Calculate new width based on mouse pos. Need to factor in panel's left offset
-            const panelElement = document.getElementById(`panel-container-${panelId}`);
-            if (panelElement) {
-                const panelRect = panelElement.getBoundingClientRect();
-                let newWidth = mouseMoveEvent.clientX - panelRect.left;
-                
-                // Constraints
-                if (newWidth < 150) newWidth = 150;
-                if (newWidth > 600) newWidth = 600;
-                
-                setSidebarWidth(newWidth);
-            }
+            if (!isResizingRef.current || !panelContainerRef.current) return;
+            const panelRect = panelContainerRef.current.getBoundingClientRect();
+            const newWidth = Math.max(150, Math.min(600, mouseMoveEvent.clientX - panelRect.left));
+            setSidebarWidth(newWidth);
         };
 
         const handleMouseUp = () => {
@@ -146,26 +150,21 @@ const Panel = ({
             document.body.style.cursor = 'default';
             window.removeEventListener('mousemove', handleMouseMove);
             window.removeEventListener('mouseup', handleMouseUp);
-            // Save final width
-            // Need latest state value, but closure has stale state. 
-            // It's easier to just save it via an effect or using the ref trick, 
-            // but for simplicity we'll just save it in an effect watching sidebarWidth
         };
 
         window.addEventListener('mousemove', handleMouseMove);
         window.addEventListener('mouseup', handleMouseUp);
     };
 
-    React.useEffect(() => {
+    useEffect(() => {
         localStorage.setItem(`sidebar_width_${panelId}`, sidebarWidth.toString());
     }, [sidebarWidth, panelId]);
 
     // Keyboard shortcuts: Enter = fullscreen, Ctrl+Enter = panel-maximized
-    React.useEffect(() => {
-        if (!isActive) return; // only handle keys for the focused panel
+    useEffect(() => {
+        if (!isActive) return;
 
         const handleKeyDown = (e) => {
-            // Don't intercept when viewer is already open, or when typing in an input
             if (viewingIndex !== null) return;
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
             if (selectedIndices.size !== 1) return;
@@ -173,55 +172,49 @@ const Panel = ({
             if (e.key === 'Enter') {
                 e.preventDefault();
                 const index = Array.from(selectedIndices)[0];
-                if (e.ctrlKey || e.metaKey) {
-                    // Ctrl/Cmd + Enter → panel-level view
-                    setIsPanelMaximized(true);
-                    setViewingIndex(index);
-                } else {
-                    // Enter → fullscreen view
-                    setIsPanelMaximized(false);
-                    setViewingIndex(index);
-                }
+                if (!images[index] || images[index].isHeaderCard) return;
+                setIsPanelMaximized(Boolean(e.ctrlKey || e.metaKey));
+                setViewingIndex(index);
             }
         };
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isActive, selectedIndices, viewingIndex]);
+    }, [isActive, selectedIndices, viewingIndex, images, setViewingIndex]);
 
-    // Cross-panel protocol: Allow plugins to trigger the "Maximize in Panel" native feature remotely
-    React.useEffect(() => {
+    // Cross-panel protocol: Only the active panel (or panel-1 if target matches local path) responds
+    useEffect(() => {
         const handleRemoteMaximize = (e) => {
             const { path, url, label } = e.detail || {};
             if (url) {
-                // Support viewing remote images (e.g. from cloud orders in AI Studio)
-                setRemoteImage({ path: url, url: url, name: label || 'Remote Image' });
+                if (!isActive) return;
+                setRemoteImage({ path: url, url, name: label || 'Remote Image' });
                 setIsPanelMaximized(true);
                 return;
             }
             if (!path || !images) return;
-            const index = images.findIndex(img => img.path === path);
-            if (index !== -1) {
+            const index = images.findIndex((img) => img.path === path);
+            if (index !== -1 && isActive) {
                 setViewingIndex(index);
                 setIsPanelMaximized(true);
-                // Also update selection to visually lock onto it
                 setSelectedIndices(new Set([index]));
                 setLastSelectedIndex(index);
             }
         };
         window.addEventListener('maximize-in-panel', handleRemoteMaximize);
         return () => window.removeEventListener('maximize-in-panel', handleRemoteMaximize);
-    }, [images, setViewingIndex, setSelectedIndices, setLastSelectedIndex]);
+    }, [isActive, images, setViewingIndex, setSelectedIndices, setLastSelectedIndex]);
 
     return (
         <div
+            ref={panelContainerRef}
             id={`panel-container-${panelId}`}
             className="flex h-full overflow-hidden"
             onClick={onActivate}
         >
-            {/* Sidebar - Independent for each panel */}
-            <div 
-                className="h-full flex flex-col bg-neutral-900/50 shrink-0 relative border-r border-neutral-800" 
+            {/* Sidebar */}
+            <div
+                className="h-full flex flex-col bg-neutral-900/50 shrink-0 relative border-r border-neutral-800"
                 style={{ width: `${sidebarWidth}px` }}
                 onMouseDown={onActivate}
             >
@@ -232,9 +225,8 @@ const Panel = ({
                     setConfirmModal={setConfirmModal}
                     locateTrigger={locateTrigger}
                 />
-                
-                {/* Absolute Resize Handle (Zero Layout Gap) */}
-                <div 
+
+                <div
                     className="absolute right-0 top-0 bottom-0 w-[10px] translate-x-1/2 z-20 cursor-col-resize hover:bg-blue-500/20 transition-colors"
                     onMouseDown={handleSidebarMouseDown}
                     onDoubleClick={() => setSidebarWidth(224)}
@@ -244,13 +236,12 @@ const Panel = ({
 
             {/* Main Content Area */}
             <div className="flex-1 flex flex-col h-full overflow-hidden min-w-0">
-                {/* Top Bar */}
+                {/* Panel Top Bar */}
                 <div
-                    className={`h-12 border-b border-neutral-800 flex items-center px-4 titlebar-drag-region shrink-0 transition-colors duration-200 ${isActive ? 'bg-blue-900/20 backdrop-blur' : 'bg-neutral-900/90 backdrop-blur'}`}
+                    className={`h-12 border-b border-neutral-800 flex items-center px-4 shrink-0 transition-colors duration-200 ${isActive ? 'bg-blue-900/20 backdrop-blur' : 'bg-neutral-900/90 backdrop-blur'}`}
                     onMouseDown={onActivate}
                 >
-                    {/* Left Side Controls */}
-                    <div className="flex items-center gap-1.5 mr-2 -ml-2 no-drag">
+                    <div className="flex items-center gap-1.5 mr-2 -ml-2">
                         <button
                             onClick={(e) => {
                                 e.stopPropagation();
@@ -264,12 +255,12 @@ const Panel = ({
                         </button>
                     </div>
 
-                    <div className={`flex-1 font-medium text-sm truncate text-center no-drag flex items-center justify-center gap-2 ${isActive ? 'text-blue-400' : 'text-gray-400'}`}>
-                        {currentFolder && currentFolder !== 'Favorites' && !currentFolder.startsWith('Tag: ') && !currentFolder.startsWith('Tags ') && (
+                    <div className={`flex-1 font-medium text-sm truncate text-center flex items-center justify-center gap-2 ${isActive ? 'text-blue-400' : 'text-gray-400'}`}>
+                        {isRealFolder && (
                             <button
                                 onClick={(e) => {
                                     e.stopPropagation();
-                                    setLocateTrigger(prev => prev + 1);
+                                    setLocateTrigger((prev) => prev + 1);
                                 }}
                                 className="text-gray-500 hover:text-white p-1 rounded transition-colors"
                                 title={t('locateTree')}
@@ -278,15 +269,12 @@ const Panel = ({
                             </button>
                         )}
                         <span>{currentFolder ? (currentFolder.length > 60 ? '...' + currentFolder.slice(-60) : currentFolder) : `${t('panel')} ${panelId}`}</span>
-                        {currentFolder && currentFolder !== 'Favorites' && !currentFolder.startsWith('Tag: ') && !currentFolder.startsWith('Tags ') && (
-                            <CopyButton path={currentFolder} />
-                        )}
+                        {isRealFolder && <CopyButton path={currentFolder} />}
                     </div>
 
-                    {/* Right Side Controls */}
                     <div className={`flex items-center gap-1 ml-2 ${hasCloseButton ? 'mr-8' : ''}`}>
                         <button
-                            onClick={() => panelState.setIsRecursive(prev => !prev)}
+                            onClick={() => panelState.setIsRecursive((prev) => !prev)}
                             className={`px-2 rounded h-8 transition-colors flex items-center justify-center ${panelState.isRecursive ? 'bg-blue-500/20 text-blue-400' : 'hover:bg-neutral-700/50 text-gray-400'}`}
                             title={t('penetrationBrowse')}
                         >
@@ -299,15 +287,14 @@ const Panel = ({
                     </div>
                 </div>
 
-                {/* Content area */}
-                <div className="flex-1 flex flex-col overflow-hidden relative" onMouseDown={handleBackgroundClick}>
-                    {/* Grid - Scrollable */}
+                {/* Content Area (single scroll container owned by ImageGrid) */}
+                <div className="flex-1 flex flex-col overflow-hidden relative" onMouseDown={onActivate}>
                     {loading ? (
                         <div className="flex items-center justify-center h-full text-gray-500">
                             {t('loading')}
                         </div>
                     ) : (
-                        <div className="absolute inset-0 flex flex-col min-w-0 bg-black/40 overflow-y-auto">
+                        <div className="absolute inset-0 flex flex-col min-w-0 bg-black/40 overflow-hidden">
                             <ImageGrid
                                 images={images}
                                 selectedIndices={selectedIndices}
@@ -317,13 +304,13 @@ const Panel = ({
                                 currentFolder={currentFolder}
                                 aspectRatio={aspectRatio}
                                 isActive={isActive}
-                                onRefresh={() => handleFolderSelect(currentFolder)}
+                                onRefresh={refreshCurrentView}
                                 setConfirmModal={setConfirmModal}
                             />
                         </div>
                     )}
 
-                    {/* Bottom Panel (Fixed Overlay) — hidden when viewing image (fullscreen or maximized) */}
+                    {/* Bottom Panel */}
                     {!loading && !isPanelMaximized && viewingIndex === null && (
                         <BottomPanel
                             isActive={isActive}
@@ -331,11 +318,9 @@ const Panel = ({
                             images={images}
                             aspectRatio={aspectRatio}
                             setAspectRatio={setAspectRatio}
-                            isViewing={viewingIndex !== null && !isPanelMaximized}
                             onTagsChange={() => {
-                                if (currentFolder && currentFolder.startsWith('Tag: ')) {
-                                    const tagName = currentFolder.replace('Tag: ', '');
-                                    handleTagSelect(tagName);
+                                if (currentFolder && (currentFolder.startsWith('Tag: ') || currentFolder.startsWith('Tags ('))) {
+                                    refreshCurrentView();
                                 }
                             }}
                             onPanelMaximize={(index) => {
@@ -345,7 +330,7 @@ const Panel = ({
                         />
                     )}
 
-                    {/* Viewer — fullscreen when opened via double-click, panel-contained when opened via Maximize button */}
+                    {/* Viewer: Fullscreen */}
                     {viewingIndex !== null && !isPanelMaximized && !remoteImage && (
                         <div className="fixed inset-0 bg-black z-[200] flex flex-col items-center justify-center">
                             <ImageViewer
@@ -358,6 +343,8 @@ const Panel = ({
                             />
                         </div>
                     )}
+
+                    {/* Viewer: Panel-contained */}
                     {(viewingIndex !== null || remoteImage) && isPanelMaximized && (
                         <ImageViewer
                             image={remoteImage || images[viewingIndex]}

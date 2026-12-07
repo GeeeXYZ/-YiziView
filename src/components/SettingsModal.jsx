@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { X, Trash2, Download, Upload, Settings as SettingsIcon, Keyboard, Blocks, Sliders, Zap, Database, Info, FolderOpen, Puzzle } from 'lucide-react';
 import ConfirmModal from './ui/ConfirmModal';
 import { useTranslation } from '../hooks/useTranslation';
+import { modelThumbnailGenerator } from '../utils/ModelThumbnailGenerator';
+import { thumbnailScheduler } from '../utils/thumbnailScheduler';
 import { setLanguage } from '../locales/i18n';
 
 // ─── Keyboard Shortcut Data ────────────────────────────────────────────────
@@ -187,7 +189,7 @@ const SettingsModal = ({ isOpen, onClose }) => {
         };
         try {
             setPluginShortcuts(JSON.parse(localStorage.getItem('yizi_plugin_shortcuts') || '{}'));
-        } catch(e){}
+        } catch { /* ignore invalid JSON */ }
         updateActions();
         
         let unsubActions;
@@ -265,7 +267,7 @@ const SettingsModal = ({ isOpen, onClose }) => {
                     setTimeout(() => setUpdateMessage(''), 3000);
                 }
             }
-        } catch (e) {
+        } catch {
             setUpdateStatus('error');
             setUpdateMessage('Failed to check for updates. Make sure you are connected.');
         }
@@ -321,8 +323,10 @@ const SettingsModal = ({ isOpen, onClose }) => {
         setClearing(true);
         try {
             await window.electron.clearThumbnailCache();
+            thumbnailScheduler.clearAll();
+            modelThumbnailGenerator.invalidate();
             alert('Thumbnail cache cleared successfully!');
-        } catch (error) {
+        } catch {
             alert('Failed to clear thumbnail cache.');
         } finally {
             setClearing(false);
@@ -342,7 +346,7 @@ const SettingsModal = ({ isOpen, onClose }) => {
             }
             const result = await window.electron.exportSettings(frontendSettings);
             if (result.success) alert(`Settings exported successfully to:\n${result.path}`);
-        } catch (error) {
+        } catch {
             alert('Failed to export settings.');
         } finally {
             setExporting(false);
@@ -362,7 +366,7 @@ const SettingsModal = ({ isOpen, onClose }) => {
                 alert(`Settings imported successfully!`);
                 window.location.reload();
             }
-        } catch (error) {
+        } catch {
             alert('Failed to import settings.');
         } finally {
             setImporting(false);

@@ -1,62 +1,121 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { FileSystem } from '@/managers/FileSystem';
+import { metadataStore, toLocalMediaUrl } from '@/stores/metadataStore';
+
+const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+const normalizePath = (p) => (p ? p.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase() : '');
+
+export function isVirtualViewPath(folderPath) {
+    if (!folderPath) return true;
+    return (
+        folderPath === 'Favorites' ||
+        folderPath.startsWith('Tag: ') ||
+        folderPath.startsWith('Tags (')
+    );
+}
+
+export function parseTagViewPath(viewPath) {
+    if (!viewPath) return null;
+    if (viewPath.startsWith('Tag: ')) {
+        const tag = viewPath.substring(5).trim();
+        return tag ? { tags: [tag], mode: 'union' } : null;
+    }
+    const match = viewPath.match(/^Tags \((AND|OR)\): (.+)$/);
+    if (match) {
+        const mode = match[1] === 'AND' ? 'intersection' : 'union';
+        const tags = match[2].split(', ').map((t) => t.trim()).filter(Boolean);
+        return tags.length > 0 ? { tags, mode } : null;
+    }
+    return null;
+}
+
+function buildFavoriteItems() {
+    const favPaths = metadataStore.getFavoritesList();
+    return favPaths.map((p) => ({
+        name: p.split(/[\\/]/).pop() || p,
+        path: p,
+        url: toLocalMediaUrl(p),
+        size: 0,
+        mtimeMs: 0,
+        subDir: ''
+    }));
+}
 
 /**
- * Custom hook to manage state for a single panel
- * Each panel has its own folder, images, selection, etc.
+ * Custom hook to manage state for a single panel.
+ * Guarantees race-free async navigation, O(N) selection sync, natural sorting,
+ * and complete lifecycle closure across real folders, recursive mode, tags, and favorites.
  */
 export const usePanelState = (panelId) => {
     const [currentFolder, setCurrentFolder] = useState(null);
     const [images, setImages] = useState([]);
     const [loading, setLoading] = useState(false);
-    const [selectedIndices, setSelectedIndices] = useState(new Set());
+    const [selectedIndices, setSelectedIndices] = useState(() => new Set());
     const [lastSelectedIndex, setLastSelectedIndex] = useState(null);
     const [viewingIndex, setViewingIndex] = useState(null);
     const [aspectRatio, setAspectRatio] = useState(() => localStorage.getItem(`yizi_grid_aspect_ratio_${panelId}`) || '1:1');
     const [isRecursive, setIsRecursive] = useState(() => localStorage.getItem(`yizi_panel_recursive_${panelId}`) === 'true');
     const [history, setHistory] = useState([]);
+    const [sortConfig, setSortConfig] = useState({ type: 'date', direction: 'desc' });
+
+    const requestSeqRef = useRef(0);
+    const prevRecursiveRef = useRef(isRecursive);
 
     useEffect(() => {
         localStorage.setItem(`yizi_grid_aspect_ratio_${panelId}`, aspectRatio);
     }, [aspectRatio, panelId]);
 
     useEffect(() => {
-        localStorage.setItem(`yizi_panel_recursive_${panelId}`, isRecursive);
+        localStorage.setItem(`yizi_panel_recursive_${panelId}`, String(isRecursive));
     }, [isRecursive, panelId]);
 
-    const [sortConfig, setSortConfig] = useState({ type: 'date', direction: 'desc' });
+    const stateRef = useRef({
+        images,
+        viewingIndex,
+        selectedIndices,
+        currentFolder,
+        sortConfig,
+        isRecursive,
+    });
+    stateRef.current = {
+        images,
+        viewingIndex,
+        selectedIndices,
+        currentFolder,
+        sortConfig,
+        isRecursive,
+    };
 
-    const stateRef = useRef({ images, viewingIndex, selectedIndices });
-    stateRef.current = { images, viewingIndex, selectedIndices };
-
-    // Help application sort
-    const applySort = useCallback((imgs, config = sortConfig, currentRecursive = isRecursive) => {
+    const applySort = useCallback((imgs, config = stateRef.current.sortConfig, currentRecursive = stateRef.current.isRecursive) => {
         const { type, direction } = config;
-        let processedImages = imgs.filter(img => !img.isHeaderCard);
+        const processedImages = imgs.filter((img) => !img.isHeaderCard);
+        const dirSign = direction === 'asc' ? 1 : -1;
+
+        const compareItems = (a, b) => {
+            if (type === 'name') {
+                return dirSign * naturalCollator.compare(a.name || '', b.name || '');
+            }
+            if (type === 'date') {
+                const diff = (a.mtimeMs || 0) - (b.mtimeMs || 0);
+                if (diff !== 0) return dirSign * diff;
+                return naturalCollator.compare(a.name || '', b.name || '');
+            }
+            return 0;
+        };
 
         if (currentRecursive) {
-            // First pass: Group by subDir
             processedImages.sort((a, b) => {
                 const subA = a.subDir || '';
                 const subB = b.subDir || '';
                 if (subA !== subB) {
                     if (subA !== '' && subB === '') return -1;
                     if (subA === '' && subB !== '') return 1;
-                    return subA.localeCompare(subB);
+                    return naturalCollator.compare(subA, subB);
                 }
-                
-                // Secondary pass: Original Sort Logic
-                if (type === 'name') {
-                    const nameA = a.name.toLowerCase();
-                    const nameB = b.name.toLowerCase();
-                    return direction === 'asc' ? nameA.localeCompare(nameB) : nameB.localeCompare(nameA);
-                } else if (type === 'date') {
-                    return direction === 'asc' ? a.mtimeMs - b.mtimeMs : b.mtimeMs - a.mtimeMs;
-                }
-                return 0;
+                return compareItems(a, b);
             });
 
-            // Second pass: Inject Header Dummy objects
             const finalImages = [];
             let currentGroup = null;
 
@@ -64,10 +123,9 @@ export const usePanelState = (panelId) => {
                 const group = img.subDir || '';
                 if (group !== currentGroup) {
                     currentGroup = group;
-                    // Only inject header for ACTUAL subdirectories
                     if (group !== '') {
                         finalImages.push({
-                            path: `__header__${group}`, // Unique path id for key
+                            path: `__header__${group}`,
                             isHeaderCard: true,
                             subDir: group,
                             name: group.split('/').pop() || group
@@ -77,188 +135,256 @@ export const usePanelState = (panelId) => {
                 finalImages.push(img);
             }
             return finalImages;
-        } else {
-            // Original sorting
-            return processedImages.sort((a, b) => {
-                if (type === 'name') {
-                    const nameA = a.name.toLowerCase();
-                    const nameB = b.name.toLowerCase();
-                    return direction === 'asc'
-                        ? nameA.localeCompare(nameB)
-                        : nameB.localeCompare(nameA);
-                } else if (type === 'date') {
-                    return direction === 'asc'
-                        ? a.mtimeMs - b.mtimeMs
-                        : b.mtimeMs - a.mtimeMs;
+        }
+
+        return processedImages.sort(compareItems);
+    }, []);
+
+    // O(N) preservation of viewing & selection state after an in-place refresh
+    const applyPreservedRefresh = useCallback((sortedImages) => {
+        const state = stateRef.current;
+        const pathToIndex = new Map();
+        for (let i = 0; i < sortedImages.length; i++) {
+            pathToIndex.set(sortedImages[i].path, i);
+        }
+
+        let newViewingIndex = state.viewingIndex;
+        let newSelectedIndices = new Set();
+        let newLastSelectedIndex = null;
+
+        if (state.viewingIndex !== null && state.images[state.viewingIndex]) {
+            const currentPath = state.images[state.viewingIndex].path;
+            const foundIdx = pathToIndex.get(currentPath);
+            if (foundIdx === undefined) {
+                newViewingIndex = null;
+            } else {
+                newViewingIndex = foundIdx;
+                newSelectedIndices = new Set([foundIdx]);
+                newLastSelectedIndex = foundIdx;
+            }
+        }
+
+        if (newViewingIndex === null) {
+            state.selectedIndices.forEach((idx) => {
+                const item = state.images[idx];
+                if (item && !item.isHeaderCard) {
+                    const nIdx = pathToIndex.get(item.path);
+                    if (nIdx !== undefined) {
+                        newSelectedIndices.add(nIdx);
+                        newLastSelectedIndex = nIdx;
+                    }
                 }
-                return 0;
             });
         }
-    }, [sortConfig, isRecursive]);
 
-    // Folder change listener (Auto-refresh)
+        setImages(sortedImages);
+        setViewingIndex(newViewingIndex);
+        setSelectedIndices(newSelectedIndices);
+        setLastSelectedIndex(newLastSelectedIndex);
+    }, []);
+
+    // Folder change listener (supports both flat and recursive modes + isolates by panelId)
     useEffect(() => {
-        if (!currentFolder || currentFolder === 'Favorites' || currentFolder.startsWith('Tag: ') || currentFolder.startsWith('Tags (')) return;
+        if (isVirtualViewPath(currentFolder)) return;
 
         let debounceTimer = null;
+        let cancelled = false;
+        const normCurrent = normalizePath(currentFolder);
 
-        const handleFolderChange = async ({ type, path: changedPath }) => {
-            const changedDir = await window.electron.getDirname(changedPath);
-            const normalize = (p) => p ? p.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase() : '';
-            if (normalize(changedDir) === normalize(currentFolder)) {
-                if (debounceTimer) clearTimeout(debounceTimer);
-                debounceTimer = setTimeout(async () => {
-                    const updatedImages = await FileSystem.scanFolder(currentFolder, panelId, isRecursive);
-                    const sortedImages = applySort(updatedImages);
-                    
-                    const state = stateRef.current;
-                    let newViewingIndex = state.viewingIndex;
-                    let newSelectedIndices = new Set();
-                    let newLastSelectedIndex = null;
+        const handleFolderChange = async ({ path: changedPath, panelId: eventPanelId }) => {
+            if (eventPanelId && eventPanelId !== panelId) return;
+            if (!changedPath) return;
 
-                    if (state.viewingIndex !== null && state.images[state.viewingIndex]) {
-                        const currentPath = state.images[state.viewingIndex].path;
-                        newViewingIndex = sortedImages.findIndex(img => img.path === currentPath);
-                        if (newViewingIndex === -1) {
-                            // If original image deleted or renamed, try to fallback or clear
-                            newViewingIndex = null;
-                        } else {
-                            newSelectedIndices = new Set([newViewingIndex]);
-                            newLastSelectedIndex = newViewingIndex;
-                        }
-                    }
-
-                    if (newViewingIndex === null) {
-                        state.selectedIndices.forEach(idx => {
-                            if (state.images[idx]) {
-                                const path = state.images[idx].path;
-                                const nIdx = sortedImages.findIndex(img => img.path === path);
-                                if (nIdx !== -1) {
-                                    newSelectedIndices.add(nIdx);
-                                    newLastSelectedIndex = nIdx;
-                                }
-                            }
-                        });
-                    }
-
-                    setImages(sortedImages);
-                    setViewingIndex(newViewingIndex);
-                    setSelectedIndices(newSelectedIndices);
-                    setLastSelectedIndex(newLastSelectedIndex);
-                    
-                    debounceTimer = null;
-                }, 200);
+            const normChanged = normalizePath(changedPath);
+            let isMatch = false;
+            if (isRecursive) {
+                isMatch = normChanged.startsWith(`${normCurrent}/`);
+            } else {
+                const changedDir = await window.electron.getDirname(changedPath);
+                isMatch = normalizePath(changedDir) === normCurrent;
             }
+
+            if (!isMatch || cancelled) return;
+
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(async () => {
+                debounceTimer = null;
+                const reqSeq = requestSeqRef.current;
+                const updatedImages = await FileSystem.scanFolder(currentFolder, panelId, isRecursive);
+                if (cancelled || requestSeqRef.current !== reqSeq) return;
+                const sortedImages = applySort(updatedImages, stateRef.current.sortConfig, isRecursive);
+                applyPreservedRefresh(sortedImages);
+            }, 250);
         };
 
         const removeListener = window.electron.onFolderChange((event, data) => handleFolderChange(data));
         return () => {
+            cancelled = true;
             if (removeListener) removeListener();
             if (debounceTimer) clearTimeout(debounceTimer);
         };
-    }, [currentFolder, panelId, applySort]); // Fixed dependencies
+    }, [currentFolder, panelId, isRecursive, applySort, applyPreservedRefresh]);
 
-    // Handle folder selection
-    const handleFolderSelect = async (folderPath, forcedRecursive = isRecursive, isBackNavigation = false) => {
-        if (!isBackNavigation && currentFolder && folderPath !== currentFolder) {
-            setHistory(prev => [...prev, currentFolder]);
-        }
-        setCurrentFolder(folderPath);
-        setLoading(true);
-        let imgs = [];
-
-        if (folderPath === 'Favorites') {
-            const favPaths = JSON.parse(localStorage.getItem('yizi_fav_images') || '[]');
-            imgs = favPaths.map(p => {
-                const name = p.split(/[\\/]/).pop();
-                // We need to encode it properly like pathToFileURL would
-                // Since this is frontend, we'll construct the media URL carefully
-                const cleanPath = p.replace(/\\/g, '/');
-                let urlPath = cleanPath.split('/').map(encodeURIComponent).join('/');
-                if (!urlPath.startsWith('/')) urlPath = '/' + urlPath;
-                return {
-                    name,
-                    path: p,
-                    url: `media://local${urlPath}`,
-                    mtimeMs: 0
-                };
-            });
-        } else {
-            imgs = await FileSystem.scanFolder(folderPath, panelId, forcedRecursive);
-        }
-
-        setImages(applySort(imgs, sortConfig, forcedRecursive));
-        setLoading(false);
-        setSelectedIndices(new Set());
-        setLastSelectedIndex(null);
-        setViewingIndex(null);
-    };
-
-    const handleBack = useCallback(() => {
-        if (history.length > 0) {
-            const prevFolder = history[history.length - 1];
-            setHistory(prev => prev.slice(0, -1));
-            handleFolderSelect(prevFolder, isRecursive, true);
-        }
-    }, [history, isRecursive]);
-
-    // Trigger re-scan when isRecursive toggles
+    // Keep Favorites view reactively synchronized when user unfavorites items
     useEffect(() => {
-        if (currentFolder && !currentFolder.startsWith('Tag:') && currentFolder !== 'Favorites') {
-            handleFolderSelect(currentFolder, isRecursive);
-        }
-    }, [isRecursive]);
+        if (currentFolder !== 'Favorites') return;
+        const onFavsUpdated = () => {
+            const sorted = applySort(buildFavoriteItems(), stateRef.current.sortConfig, false);
+            applyPreservedRefresh(sorted);
+        };
+        window.addEventListener('fav-images-updated', onFavsUpdated);
+        return () => window.removeEventListener('fav-images-updated', onFavsUpdated);
+    }, [currentFolder, applySort, applyPreservedRefresh]);
 
-    // Handle tag selection
-    const handleTagSelect = async (tags, mode = 'union') => {
-        setCurrentFolder(null);
+    // Handle tag selection (with request sequence guard & watcher release)
+    const handleTagSelect = useCallback(async (tags, mode = 'union', isBackNavigation = false) => {
         const tagList = Array.isArray(tags) ? tags : [tags];
+        const prevFolder = stateRef.current.currentFolder;
 
         if (tagList.length === 0) {
+            requestSeqRef.current += 1;
+            FileSystem.unwatchFolder(panelId).catch(() => {});
             setImages([]);
             setCurrentFolder(null);
+            setSelectedIndices(new Set());
+            setLastSelectedIndex(null);
+            setViewingIndex(null);
             return;
         }
 
+        const modeStr = mode === 'intersection' ? 'AND' : 'OR';
+        const displayStr = tagList.length === 1 ? `Tag: ${tagList[0]}` : `Tags (${modeStr}): ${tagList.join(', ')}`;
+
+        if (!isBackNavigation && prevFolder && prevFolder !== displayStr) {
+            setHistory((prev) => [...prev, prevFolder]);
+        }
+
+        const seq = ++requestSeqRef.current;
+        FileSystem.unwatchFolder(panelId).catch(() => {});
+        setCurrentFolder(displayStr);
         setLoading(true);
+
         const files = await FileSystem.getFilesByTag(tagList, mode);
-        setImages(applySort(files));
+        if (requestSeqRef.current !== seq) return;
+
+        setImages(applySort(files, stateRef.current.sortConfig, false));
         setLoading(false);
         setSelectedIndices(new Set());
         setLastSelectedIndex(null);
         setViewingIndex(null);
+    }, [panelId, applySort]);
 
-        const modeStr = mode === 'intersection' ? 'AND' : 'OR';
-        const displayStr = tagList.length === 1 ? `Tag: ${tagList[0]}` : `Tags (${modeStr}): ${tagList.join(', ')}`;
-        setCurrentFolder(displayStr);
-    };
+    // Handle folder or virtual path selection (race-free)
+    const handleFolderSelect = useCallback(async (folderPath, forcedRecursive = stateRef.current.isRecursive, isBackNavigation = false) => {
+        if (!folderPath) return;
 
-    // Handle sort change
-    const handleSortChange = (type, direction) => {
+        // Seamlessly route tag view strings (e.g. from back history or session restore)
+        const parsedTagView = parseTagViewPath(folderPath);
+        if (parsedTagView) {
+            await handleTagSelect(parsedTagView.tags, parsedTagView.mode, isBackNavigation);
+            return;
+        }
+
+        const prevFolder = stateRef.current.currentFolder;
+        if (!isBackNavigation && prevFolder && folderPath !== prevFolder) {
+            setHistory((prev) => [...prev, prevFolder]);
+        }
+
+        const seq = ++requestSeqRef.current;
+        setCurrentFolder(folderPath);
+        setLoading(true);
+
+        let imgs = [];
+        const useRecursive = folderPath === 'Favorites' ? false : forcedRecursive;
+
+        if (folderPath === 'Favorites') {
+            FileSystem.unwatchFolder(panelId).catch(() => {});
+            imgs = buildFavoriteItems();
+        } else {
+            imgs = await FileSystem.scanFolder(folderPath, panelId, useRecursive);
+        }
+
+        if (requestSeqRef.current !== seq) return;
+
+        setImages(applySort(imgs, stateRef.current.sortConfig, useRecursive));
+        setLoading(false);
+        setSelectedIndices(new Set());
+        setLastSelectedIndex(null);
+        setViewingIndex(null);
+    }, [panelId, applySort, handleTagSelect]);
+
+    // Unified refresh for ANY view type (Folder / Recursive / Tag / Tags / Favorites)
+    const refreshCurrentView = useCallback(async () => {
+        const folder = stateRef.current.currentFolder;
+        if (!folder) return;
+
+        const seq = ++requestSeqRef.current;
+        const parsedTagView = parseTagViewPath(folder);
+
+        if (parsedTagView) {
+            const files = await FileSystem.getFilesByTag(parsedTagView.tags, parsedTagView.mode);
+            if (requestSeqRef.current !== seq) return;
+            applyPreservedRefresh(applySort(files, stateRef.current.sortConfig, false));
+            return;
+        }
+
+        if (folder === 'Favorites') {
+            applyPreservedRefresh(applySort(buildFavoriteItems(), stateRef.current.sortConfig, false));
+            return;
+        }
+
+        const imgs = await FileSystem.scanFolder(folder, panelId, stateRef.current.isRecursive);
+        if (requestSeqRef.current !== seq) return;
+        applyPreservedRefresh(applySort(imgs, stateRef.current.sortConfig, stateRef.current.isRecursive));
+    }, [panelId, applySort, applyPreservedRefresh]);
+
+    const handleBack = useCallback(() => {
+        setHistory((prev) => {
+            if (prev.length === 0) return prev;
+            const prevFolder = prev[prev.length - 1];
+            handleFolderSelect(prevFolder, stateRef.current.isRecursive, true);
+            return prev.slice(0, -1);
+        });
+    }, [handleFolderSelect]);
+
+    // Trigger re-scan ONLY when isRecursive actually toggles on a real directory
+    useEffect(() => {
+        if (prevRecursiveRef.current === isRecursive) return;
+        prevRecursiveRef.current = isRecursive;
+
+        const folder = stateRef.current.currentFolder;
+        if (folder && !isVirtualViewPath(folder)) {
+            handleFolderSelect(folder, isRecursive, true);
+        }
+    }, [isRecursive, handleFolderSelect]);
+
+    const handleSortChange = useCallback((type, direction) => {
         const newConfig = { type, direction };
         setSortConfig(newConfig);
-        setImages(applySort(images, newConfig));
-    };
+        const isRec = isVirtualViewPath(stateRef.current.currentFolder) ? false : stateRef.current.isRecursive;
+        setImages((prev) => applySort(prev, newConfig, isRec));
+    }, [applySort]);
 
-    // Navigation for viewer
-    const handleNext = () => {
-        if (viewingIndex !== null && viewingIndex < images.length - 1) {
-            let nextIdx = viewingIndex + 1;
-            while(nextIdx < images.length && images[nextIdx].isHeaderCard) {
+    const handleNext = useCallback(() => {
+        const { viewingIndex: curIdx, images: curImages } = stateRef.current;
+        if (curIdx !== null && curIdx < curImages.length - 1) {
+            let nextIdx = curIdx + 1;
+            while (nextIdx < curImages.length && curImages[nextIdx].isHeaderCard) {
                 nextIdx++;
             }
-            if (nextIdx < images.length) {
+            if (nextIdx < curImages.length) {
                 setViewingIndex(nextIdx);
                 setSelectedIndices(new Set([nextIdx]));
                 setLastSelectedIndex(nextIdx);
             }
         }
-    };
+    }, []);
 
-    const handlePrev = () => {
-        if (viewingIndex !== null && viewingIndex > 0) {
-            let prevIdx = viewingIndex - 1;
-            while(prevIdx >= 0 && images[prevIdx].isHeaderCard) {
+    const handlePrev = useCallback(() => {
+        const { viewingIndex: curIdx, images: curImages } = stateRef.current;
+        if (curIdx !== null && curIdx > 0) {
+            let prevIdx = curIdx - 1;
+            while (prevIdx >= 0 && curImages[prevIdx].isHeaderCard) {
                 prevIdx--;
             }
             if (prevIdx >= 0) {
@@ -267,56 +393,63 @@ export const usePanelState = (panelId) => {
                 setLastSelectedIndex(prevIdx);
             }
         }
-    };
+    }, []);
 
-    // Image click handler
-    const handleImageClick = (index, e) => {
-        let newSelection = new Set(selectedIndices);
+    const handleImageClick = useCallback((index, e) => {
+        const { images: curImages, selectedIndices: curSel } = stateRef.current;
+        let newSelection = new Set(curSel);
 
-        if (e.shiftKey && lastSelectedIndex !== null) {
-            const start = Math.min(lastSelectedIndex, index);
-            const end = Math.max(lastSelectedIndex, index);
+        setLastSelectedIndex((prevLast) => {
+            if (e.shiftKey && prevLast !== null) {
+                const start = Math.min(prevLast, index);
+                const end = Math.max(prevLast, index);
 
-            if (!e.ctrlKey) {
-                newSelection = new Set();
-            }
-
-            for (let i = start; i <= end; i++) {
-                if (images[i] && !images[i].isHeaderCard) {
-                    newSelection.add(i);
+                if (!e.ctrlKey && !e.metaKey) {
+                    newSelection = new Set();
                 }
-            }
-        } else if (e.metaKey || e.ctrlKey) {
-            if (newSelection.has(index)) {
-                newSelection.delete(index);
-            } else {
-                if (images[index] && !images[index].isHeaderCard) newSelection.add(index);
-            }
-            if (images[index] && !images[index].isHeaderCard) setLastSelectedIndex(index);
-        } else {
-            if (images[index] && !images[index].isHeaderCard) {
-                newSelection = new Set([index]);
-                setLastSelectedIndex(index);
-            } else {
-                newSelection = new Set();
-            }
-        }
 
+                for (let i = start; i <= end; i++) {
+                    if (curImages[i] && !curImages[i].isHeaderCard) {
+                        newSelection.add(i);
+                    }
+                }
+                setSelectedIndices(newSelection);
+                return prevLast;
+            }
+
+            if (e.metaKey || e.ctrlKey) {
+                if (newSelection.has(index)) {
+                    newSelection.delete(index);
+                } else if (curImages[index] && !curImages[index].isHeaderCard) {
+                    newSelection.add(index);
+                }
+                setSelectedIndices(newSelection);
+                return curImages[index] && !curImages[index].isHeaderCard ? index : prevLast;
+            }
+
+            if (curImages[index] && !curImages[index].isHeaderCard) {
+                setSelectedIndices(new Set([index]));
+                return index;
+            }
+
+            setSelectedIndices(new Set());
+            return null;
+        });
+    }, []);
+
+    const handleSelectionChange = useCallback((newSelection) => {
         setSelectedIndices(newSelection);
-    };
+    }, []);
 
-    const handleSelectionChange = (newSelection) => {
-        setSelectedIndices(newSelection);
-    };
-
-    const handleImageDoubleClick = (index) => {
+    const handleImageDoubleClick = useCallback((index) => {
+        const curImages = stateRef.current.images;
+        if (!curImages[index] || curImages[index].isHeaderCard) return;
         setViewingIndex(index);
         setSelectedIndices(new Set([index]));
         setLastSelectedIndex(index);
-    };
+    }, []);
 
     return {
-        // State
         currentFolder,
         images,
         loading,
@@ -327,7 +460,6 @@ export const usePanelState = (panelId) => {
         sortConfig,
         isRecursive,
 
-        // Setters
         setImages,
         setSelectedIndices,
         setLastSelectedIndex,
@@ -339,9 +471,9 @@ export const usePanelState = (panelId) => {
         canGoBack: history.length > 0,
         handleBack,
 
-        // Handlers
         handleFolderSelect,
         handleTagSelect,
+        refreshCurrentView,
         handleNext,
         handlePrev,
         handleImageClick,

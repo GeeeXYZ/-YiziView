@@ -1,121 +1,111 @@
-
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, memo } from 'react';
+import { Box } from 'lucide-react';
 import { FileSystem } from '../managers/FileSystem';
+import { isVideoFile, isModelFile, getModelExtension } from '../utils/mediaTypes';
+import { modelThumbnailGenerator } from '../utils/ModelThumbnailGenerator';
+import { thumbnailScheduler } from '../utils/thumbnailScheduler';
+import { useThumbFit, useThumbSize } from '../stores/metadataStore';
 
-const Thumbnail = ({ src, path, alt, className, style, draggable, onDragStart }) => {
-    const [thumbSrc, setThumbSrc] = useState(null); // Null means not loaded yet
-    const [isVisible, setIsVisible] = useState(false);
-    const [thumbFit, setThumbFit] = useState(() => localStorage.getItem('settings_thumb_fit') || 'cover');
-    const imgRef = useRef(null);
+const TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+const Thumbnail = memo(({ src, path, alt, className = '', style, draggable, onDragStart }) => {
+    const thumbFit = useThumbFit();
+    const thumbSize = useThumbSize();
+    const isVideo = isVideoFile(path);
+    const isModel = isModelFile(path);
+
+    const [thumbSrc, setThumbSrc] = useState(null);
+    const [modelFailed, setModelFailed] = useState(false);
+    const [reloadNonce, setReloadNonce] = useState(0);
     const videoRef = useRef(null);
 
-    const isVideo = path && /\.(mp4|webm|mov|mkv)$/i.test(path);
+    const cachedSrc = (!path || isVideo || reloadNonce > 0) ? null : thumbnailScheduler.getCached(path, thumbSize);
+    const displaySrc = cachedSrc || thumbSrc;
 
+    // Subscribe to surgical invalidations (single path or global cache clear) — zero per-card window listeners
     useEffect(() => {
-        const handleSettingsUpdate = () => {
-            setThumbFit(localStorage.getItem('settings_thumb_fit') || 'cover');
-        };
-        window.addEventListener('settings-updated', handleSettingsUpdate);
-        return () => window.removeEventListener('settings-updated', handleSettingsUpdate);
-    }, []);
-
-    useEffect(() => {
-        const observer = new IntersectionObserver(
-            ([entry]) => {
-                setIsVisible(entry.isIntersecting);
-            },
-            { rootMargin: '400px' } // Preload buffer
-        );
-
-        if (imgRef.current) {
-            observer.observe(imgRef.current);
-        }
-
-        return () => observer.disconnect();
-    }, []);
-
-    useEffect(() => {
-        const reloadThumbnail = async (timestamp) => {
-            window.imageTimestamps = window.imageTimestamps || {};
-            window.imageTimestamps[path] = timestamp;
-
-            if (thumbSrc) {
-                try {
-                    const preferredSize = parseInt(localStorage.getItem('settings_thumb_size')) || 600;
-                    const t = await FileSystem.getThumbnail(path, preferredSize);
-                    const base = t.split('?')[0];
-                    setThumbSrc(`${base}?t=${timestamp}`);
-                } catch (err) {
-                    const base = src.split('?')[0];
-                    setThumbSrc(`${base}?t=${timestamp}`);
-                }
-            }
-        };
-
-        const handleImageUpdated = (e) => {
-            if (e.detail && e.detail.path === path) {
-                reloadThumbnail(e.detail.timestamp);
-            }
-        };
-
-        const handleFolderCleared = (e) => {
-            if (e.detail && path && path.startsWith(e.detail.folder)) {
-                reloadThumbnail(e.detail.timestamp);
-            }
-        };
-
-        window.addEventListener('image-updated', handleImageUpdated);
-        window.addEventListener('folder-thumbnails-cleared', handleFolderCleared);
-
-        return () => {
-            window.removeEventListener('image-updated', handleImageUpdated);
-            window.removeEventListener('folder-thumbnails-cleared', handleFolderCleared);
-        };
-    }, [path, thumbSrc, src]);
-
-    useEffect(() => {
-        if (!isVisible) {
-            // Unload to save VRAM when out of view
-            setThumbSrc(null);
-            return;
-        }
-
         if (!path || isVideo) return;
 
+        const triggerReload = () => {
+            if (isModel) modelThumbnailGenerator.invalidate(path);
+            setReloadNonce((n) => n + 1);
+        };
+
+        const unsubPath = thumbnailScheduler.subscribePath(path, triggerReload);
+        const unsubGlobal = thumbnailScheduler.subscribeGlobal(triggerReload);
+        return () => {
+            unsubPath();
+            unsubGlobal();
+        };
+    }, [path, isVideo, isModel]);
+
+    // Viewport-first scheduled loading with automatic AbortController cancellation on unmount
+    useEffect(() => {
+        if (!path || isVideo) return;
+
+        // Fast path: synchronous LRU hit already reflected via displaySrc
+        if (cachedSrc) return;
+
         let active = true;
+        const controller = new AbortController();
 
         const load = async () => {
             try {
-                // Request thumbnail from backend
-                const preferredSize = parseInt(localStorage.getItem('settings_thumb_size')) || 600;
-                let t = await FileSystem.getThumbnail(path, preferredSize);
+                const url = await thumbnailScheduler.request(path, thumbSize, controller.signal);
+                if (!active || controller.signal.aborted) return;
 
-                // Append global timestamp if available
-                if (window.imageTimestamps && window.imageTimestamps[path]) {
-                    const base = t.split('?')[0];
-                    t = `${base}?t=${window.imageTimestamps[path]}`;
+                if (isModel) {
+                    if (url) {
+                        setModelFailed(false);
+                        setThumbSrc(url);
+                        return;
+                    }
+                    // Disk cache miss: render offscreen via singleton WebGL thumbnailer & persist
+                    const dataUrl = await modelThumbnailGenerator.renderThumbnail(
+                        src,
+                        path,
+                        thumbSize,
+                        controller.signal
+                    );
+                    if (!active || controller.signal.aborted) return;
+                    setModelFailed(false);
+                    setThumbSrc(dataUrl);
+                    thumbnailScheduler.setCached(path, thumbSize, dataUrl);
+                    FileSystem.saveThumbnailCache(path, thumbSize, dataUrl)
+                        .then((savedUrl) => {
+                            if (savedUrl) thumbnailScheduler.setCached(path, thumbSize, savedUrl);
+                        })
+                        .catch(() => {});
+                    return;
                 }
 
-                if (active) setThumbSrc(t);
+                if (url) {
+                    setThumbSrc(url);
+                }
             } catch (e) {
-                // Fallback to original
-                let fallback = src;
-                if (window.imageTimestamps && window.imageTimestamps[path]) {
-                    const base = src.split('?')[0];
-                    fallback = `${base}?t=${window.imageTimestamps[path]}`;
+                if (!active || controller.signal.aborted || e?.name === 'AbortError') return;
+                if (isModel) {
+                    setModelFailed(true);
+                    return;
                 }
-                if (active) setThumbSrc(fallback);
+                // Fallback to original file URL
+                const ts = window.imageTimestamps?.[path];
+                const base = src ? src.split('?')[0] : '';
+                setThumbSrc(ts && base ? `${base}?t=${ts}` : src);
             }
         };
 
         load();
 
-        return () => { active = false; };
-    }, [isVisible, path, src, isVideo]);
+        return () => {
+            active = false;
+            controller.abort();
+        };
+    }, [path, src, thumbSize, isVideo, isModel, reloadNonce, cachedSrc]);
 
     const handleMouseEnter = () => {
         if (isVideo && videoRef.current) {
-            videoRef.current.play().catch(e => {/* Auto-play prevented */ });
+            videoRef.current.play().catch(() => {});
         }
     };
 
@@ -129,7 +119,6 @@ const Thumbnail = ({ src, path, alt, className, style, draggable, onDragStart })
     if (isVideo) {
         return (
             <div
-                ref={imgRef}
                 className={`relative w-full h-full bg-black ${className}`}
                 style={style}
                 draggable={draggable}
@@ -137,19 +126,15 @@ const Thumbnail = ({ src, path, alt, className, style, draggable, onDragStart })
                 onMouseEnter={handleMouseEnter}
                 onMouseLeave={handleMouseLeave}
             >
-                {isVisible ? (
-                    <video
-                        ref={videoRef}
-                        src={src}
-                        className={`w-full h-full ${thumbFit === 'contain' ? 'object-contain' : 'object-cover'}`}
-                        preload="metadata"
-                        muted
-                        playsInline
-                        loop
-                    />
-                ) : null}
-
-                {/* Play Icon Overlay */}
+                <video
+                    ref={videoRef}
+                    src={src}
+                    className={`w-full h-full ${thumbFit === 'contain' ? 'object-contain' : 'object-cover'}`}
+                    preload="metadata"
+                    muted
+                    playsInline
+                    loop
+                />
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none text-white/70">
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-8 h-8 opacity-50">
                         <path fillRule="evenodd" d="M4.5 5.653c0-1.426 1.529-2.33 2.779-1.643l11.54 6.348c1.295.712 1.295 2.573 0 3.285L7.28 19.991c-1.25.687-2.779-.217-2.779-1.643V5.653z" clipRule="evenodd" />
@@ -159,17 +144,53 @@ const Thumbnail = ({ src, path, alt, className, style, draggable, onDragStart })
         );
     }
 
+    if (isModel) {
+        const extBadge = getModelExtension(path);
+        return (
+            <div
+                className={`relative w-full h-full bg-[#1c1e24] flex items-center justify-center overflow-hidden ${className}`}
+                style={style}
+                draggable={draggable}
+                onDragStart={onDragStart}
+            >
+                {displaySrc ? (
+                    <img
+                        src={displaySrc}
+                        alt={alt}
+                        decoding="async"
+                        className={`${thumbFit === 'contain' ? 'object-contain' : 'object-cover'} w-full h-full transition-opacity duration-200`}
+                        draggable={false}
+                    />
+                ) : (
+                    <div className={`flex flex-col items-center justify-center gap-1.5 text-neutral-500 select-none ${!modelFailed ? 'animate-pulse' : ''}`}>
+                        <Box size={28} strokeWidth={1.5} className="text-neutral-400/80" />
+                        <span className="text-[10px] font-mono tracking-widest uppercase text-neutral-400/70">
+                            {extBadge}
+                        </span>
+                    </div>
+                )}
+
+                <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-sm border border-white/10 text-[10px] font-mono font-medium tracking-wider text-sky-300 flex items-center gap-1 pointer-events-none group-hover:opacity-0 transition-opacity">
+                    <Box size={10} strokeWidth={2.2} />
+                    <span>{extBadge}</span>
+                </div>
+            </div>
+        );
+    }
+
     return (
         <img
-            ref={imgRef}
-            src={isVisible && thumbSrc ? thumbSrc : 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'}
+            src={displaySrc || TRANSPARENT_PIXEL}
             alt={alt}
-            className={`${thumbFit === 'contain' ? 'object-contain' : 'object-cover'} w-full h-full transition-opacity duration-300 ${className} ${!thumbSrc && isVisible ? 'opacity-0' : 'opacity-100'}`}
+            decoding="async"
+            className={`${thumbFit === 'contain' ? 'object-contain' : 'object-cover'} w-full h-full transition-opacity duration-200 ${className} ${!displaySrc ? 'opacity-0' : 'opacity-100'}`}
             style={style}
             draggable={draggable}
             onDragStart={onDragStart}
         />
     );
-};
+});
+
+Thumbnail.displayName = 'Thumbnail';
 
 export default Thumbnail;

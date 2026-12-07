@@ -4,7 +4,9 @@ contextBridge.exposeInMainWorld('electron', {
     ping: () => ipcRenderer.invoke('ping'),
     selectFolder: () => ipcRenderer.invoke('select-folder'),
     scanFolder: (path, panelId, isRecursive = false) => ipcRenderer.invoke('scan-folder', { path, panelId, isRecursive }),
+    unwatchFolder: (panelId) => ipcRenderer.invoke('unwatch-folder', panelId),
     trashFile: (path) => ipcRenderer.invoke('trash-file', path),
+    trashFiles: (paths) => ipcRenderer.invoke('trash-files', paths),
     startDrag: (path) => ipcRenderer.send('start-drag', path),
     // File System
     createFolder: (parentPath, folderName) => ipcRenderer.invoke('create-folder', { parentPath, folderName }),
@@ -18,20 +20,18 @@ contextBridge.exposeInMainWorld('electron', {
     // Drag & Drop
     getFilePath: (file) => {
         try {
-            const path = webUtils.getPathForFile(file);
-            console.log('webUtils path:', path);
-            return path;
+            return webUtils.getPathForFile(file);
         } catch (e) {
             console.error('webUtils error:', e);
             return file.path;
         }
     },
 
-    // Context Menu
-    showContextMenu: (path) => ipcRenderer.send('show-context-menu', path),
+    // File Operations & Cache
     showItemInFolder: (path) => ipcRenderer.invoke('show-item-in-folder', path),
     clearThumbnailsForFolder: (path) => ipcRenderer.invoke('clear-thumbnails-for-folder', path),
-    onContextMenuCommand: (callback) => ipcRenderer.on('context-menu-command', callback),
+    invalidateThumbnails: (paths) => ipcRenderer.invoke('invalidate-thumbnails', paths),
+    cancelThumbnails: (paths) => ipcRenderer.invoke('cancel-thumbnails', paths),
 
     // Folder Tree / Favorites
     getSubdirectories: (path) => ipcRenderer.invoke('get-subdirectories', path),
@@ -62,27 +62,17 @@ contextBridge.exposeInMainWorld('electron', {
 
     // Tag System
     getTags: () => ipcRenderer.invoke('get-tags'),
-    createTag: async (tagName) => {
-        const newTags = await ipcRenderer.invoke('create-tag', tagName);
-        window.dispatchEvent(new CustomEvent('tags-updated', { detail: newTags }));
-        return newTags;
-    },
-    renameTag: async (oldName, newName) => {
-        const newTags = await ipcRenderer.invoke('rename-tag', { oldName, newName });
-        window.dispatchEvent(new CustomEvent('tags-updated', { detail: newTags }));
-        return newTags;
-    },
-    deleteTag: async (tagName) => {
-        const newTags = await ipcRenderer.invoke('delete-tag', tagName);
-        window.dispatchEvent(new CustomEvent('tags-updated', { detail: newTags }));
-        return newTags;
-    },
+    createTag: (tagName) => ipcRenderer.invoke('create-tag', tagName),
+    renameTag: (oldName, newName) => ipcRenderer.invoke('rename-tag', { oldName, newName }),
+    deleteTag: (tagName) => ipcRenderer.invoke('delete-tag', tagName),
     addFilesToTag: (files, tagName) => ipcRenderer.invoke('add-files-to-tag', { files, tagName }),
     removeFilesFromTag: (files, tagName) => ipcRenderer.invoke('remove-files-from-tag', { files, tagName }),
     getFilesByTag: (args) => ipcRenderer.invoke('get-files-by-tag', args),
     getTagsForFiles: (filePaths) => ipcRenderer.invoke('get-tags-for-files', filePaths),
     readImageMetadata: (filePath) => ipcRenderer.invoke('read-image-metadata', filePath),
+    getImageDimensions: (filePath) => ipcRenderer.invoke('get-image-dimensions', filePath),
     getThumbnail: (filePath, size) => ipcRenderer.invoke('get-thumbnail', filePath, size),
+    saveThumbnailCache: (filePath, size, dataUrl) => ipcRenderer.invoke('save-thumbnail-cache', { filePath, size, dataUrl }),
     cropImage: (imagePath, cropData) => ipcRenderer.invoke('crop-image', { imagePath, cropData }),
     saveEditedImage: (imagePath, dataUrl, overwrite) => ipcRenderer.invoke('save-edited-image', { imagePath, dataUrl, overwrite }),
 

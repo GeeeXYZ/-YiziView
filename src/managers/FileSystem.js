@@ -1,19 +1,14 @@
+import { metadataStore } from '../stores/metadataStore';
+
 /**
  * FileSystem Manager
  * Handles communication with the Electron Main process for file operations.
  */
 export const FileSystem = {
-    /**
-     * Select a folder via native dialog.
-     * @returns {Promise<string|null>}
-     */
     selectFolder: async () => {
         return await window.electron.selectFolder();
     },
 
-    /**
-     * Scan a folder for images.
-     */
     scanFolder: async (folderPath, panelId, isRecursive = false) => {
         if (!folderPath) return [];
         try {
@@ -24,144 +19,61 @@ export const FileSystem = {
         }
     },
 
-    /**
-     * Internal metadata sync (Colors, Favorites) on file operations
-     */
-    _syncMetadata: (oldPath, newPath, action) => {
-        try {
-            // 1. Image Colors
-            const colors = JSON.parse(localStorage.getItem('yizi_image_colors') || '{}');
-            let colorsChanged = false;
-            if (action === 'delete') {
-                if (colors[oldPath]) {
-                    delete colors[oldPath];
-                    colorsChanged = true;
-                }
-            } else if (action === 'move') {
-                if (colors[oldPath]) {
-                    colors[newPath] = colors[oldPath];
-                    delete colors[oldPath];
-                    colorsChanged = true;
-                }
-            }
-            if (colorsChanged) {
-                localStorage.setItem('yizi_image_colors', JSON.stringify(colors));
-                window.dispatchEvent(new Event('image-colors-updated'));
-            }
-
-            // 2. Favorites
-            const favs = JSON.parse(localStorage.getItem('yizi_fav_images') || '[]');
-            const favSet = new Set(favs);
-            let favsChanged = false;
-            
-            if (action === 'delete') {
-                if (favSet.has(oldPath)) {
-                    favSet.delete(oldPath);
-                    favsChanged = true;
-                }
-            } else if (action === 'move') {
-                if (favSet.has(oldPath)) {
-                    favSet.delete(oldPath);
-                    favSet.add(newPath);
-                    favsChanged = true;
-                }
-            }
-            
-            if (favsChanged) {
-                localStorage.setItem('yizi_fav_images', JSON.stringify([...favSet]));
-                window.dispatchEvent(new Event('fav-images-updated'));
-            }
-        } catch (e) {
-            console.error('Failed to sync metadata:', e);
-        }
+    unwatchFolder: async (panelId) => {
+        if (!window.electron?.unwatchFolder) return true;
+        return await window.electron.unwatchFolder(panelId);
     },
 
-    /**
-     * Delete a file to trash.
-     * @param {string} filePath 
-     * @returns {Promise<boolean>}
-     */
     deleteFile: async (filePath) => {
         const result = await window.electron.trashFile(filePath);
         if (result !== false) {
-            FileSystem._syncMetadata(filePath, null, 'delete');
+            metadataStore.syncDeletePaths([filePath]);
         }
         return result;
     },
 
-    /**
-     * Show context menu for a file.
-     * @param {string} filePath
-     */
-    showContextMenu: (filePath) => {
-        window.electron.showContextMenu(filePath);
+    deleteFiles: async (filePaths) => {
+        if (!Array.isArray(filePaths) || filePaths.length === 0) return [];
+        if (window.electron?.trashFiles) {
+            const deleted = await window.electron.trashFiles(filePaths);
+            if (deleted.length > 0) {
+                metadataStore.syncDeletePaths(deleted);
+            }
+            return deleted;
+        }
+        const deleted = [];
+        for (const p of filePaths) {
+            const ok = await window.electron.trashFile(p);
+            if (ok !== false) deleted.push(p);
+        }
+        if (deleted.length > 0) {
+            metadataStore.syncDeletePaths(deleted);
+        }
+        return deleted;
     },
 
     showInFolder: (filePath) => {
         window.electron.showItemInFolder(filePath);
     },
 
-    /**
-     * Listen for context menu commands.
-     * @param {function} callback
-     */
-    onContextMenuCommand: (callback) => {
-        window.electron.onContextMenuCommand(callback);
-    },
-
-    /**
-     * Get subdirectories of a folder.
-     * @param {string} folderPath 
-     * @returns {Promise<Array>}
-     */
     getSubdirectories: async (folderPath) => {
         return await window.electron.getSubdirectories(folderPath);
     },
 
-    /**
-     * Check if a folder has subdirectories.
-     * @param {string} folderPath 
-     * @returns {Promise<boolean>}
-     */
     checkHasSubdirectories: async (folderPath) => {
         return await window.electron.checkHasSubdirectories(folderPath);
     },
 
-    /**
-     * Search recursively in the provided root directories for folders matching query
-     * @param {Array<string>} roots 
-     * @param {string} query 
-     * @returns {Promise<Array>}
-     */
     searchFolders: async (roots, query) => {
         return await window.electron.searchFolders(roots, query);
     },
 
-    /**
-     * Get favorite folders.
-     * @returns {Promise<Array>}
-     */
     getFavorites: async () => {
         return await window.electron.getFavorites();
     },
 
-    /**
-     * Save favorite folders.
-     * @param {Array} favorites 
-     * @returns {Promise<boolean>}
-     */
     saveFavorites: async (favorites) => {
         return await window.electron.saveFavorites(favorites);
-    },
-
-    /**
-     * Subscribe to folder changes.
-     * @param {function} callback
-     */
-    onFolderChange: (callback) => {
-        if (window.electron.onFolderChange) {
-            window.electron.onFolderChange(callback);
-        }
     },
 
     createFolder: async (parentPath, folderName) => {
@@ -174,32 +86,35 @@ export const FileSystem = {
             const sep = oldPath.lastIndexOf('\\') !== -1 ? '\\' : '/';
             const oldDir = oldPath.substring(0, oldPath.lastIndexOf(sep));
             const newPath = oldDir + sep + newName;
-            FileSystem._syncMetadata(oldPath, newPath, 'move');
+            metadataStore.syncMovePairs([{ oldPath, newPath }]);
         }
         return result;
     },
 
     moveItems: async (sourcePaths, targetPath) => {
         const result = await window.electron.moveItems(sourcePaths, targetPath);
-        // We only attempt to sync metadata if there wasn't a total failure
-        if (result !== false && Array.isArray(sourcePaths)) {
-            const targetSep = targetPath.indexOf('\\') !== -1 ? '\\' : '/';
-            sourcePaths.forEach(oldPath => {
+        if (result > 0 && Array.isArray(sourcePaths)) {
+            const targetSep = targetPath.includes('\\') ? '\\' : '/';
+            const pairs = sourcePaths.map((oldPath) => {
                 const sep = oldPath.lastIndexOf('\\') !== -1 ? '\\' : '/';
                 const filename = oldPath.substring(oldPath.lastIndexOf(sep) + 1);
-                const newPath = targetPath.endsWith(targetSep) ? targetPath + filename : targetPath + targetSep + filename;
-                FileSystem._syncMetadata(oldPath, newPath, 'move');
+                const newPath = targetPath.endsWith(targetSep)
+                    ? targetPath + filename
+                    : targetPath + targetSep + filename;
+                return { oldPath, newPath };
             });
+            metadataStore.syncMovePairs(pairs);
         }
         return result;
     },
 
-    // Internal Clipboard State
-    _clipboardState: { action: 'copy', paths: [] },
+    // Internal Clipboard State (backed by reactive metadataStore)
+    get _clipboardState() {
+        return metadataStore.getClipboardState();
+    },
 
     _updateClipboard: (action, paths) => {
-        FileSystem._clipboardState = { action, paths };
-        window.dispatchEvent(new CustomEvent('clipboard-changed', { detail: FileSystem._clipboardState }));
+        metadataStore.setClipboardState(action, paths);
     },
 
     copyItems: async (sourcePaths, targetPath, overwrite = false) => {
@@ -212,6 +127,16 @@ export const FileSystem = {
 
     clearThumbnailsForFolder: async (folderPath) => {
         return await window.electron.clearThumbnailsForFolder(folderPath);
+    },
+
+    invalidateThumbnails: async (filePaths) => {
+        if (!window.electron?.invalidateThumbnails) return { success: true, count: 0 };
+        return await window.electron.invalidateThumbnails(filePaths);
+    },
+
+    cancelThumbnails: async (filePaths) => {
+        if (!window.electron?.cancelThumbnails) return 0;
+        return await window.electron.cancelThumbnails(filePaths);
     },
 
     copyToClipboard: async (paths) => {
@@ -230,30 +155,6 @@ export const FileSystem = {
             return result.split('\n').map(p => p.trim()).filter(p => p);
         }
         return Array.isArray(result) ? result : [];
-    },
-
-    pasteFromClipboard: async (targetPath) => {
-        const internalState = FileSystem._clipboardState;
-        let sources = [];
-        let isCut = false;
-
-        if (internalState && internalState.paths && internalState.paths.length > 0) {
-            sources = internalState.paths;
-            isCut = internalState.action === 'cut';
-        } else {
-            sources = await FileSystem.readClipboard();
-        }
-
-        if (sources.length === 0) return 0;
-
-        let successCount = 0;
-        if (isCut) {
-            successCount = await window.electron.moveItems(sources, targetPath);
-            FileSystem._updateClipboard('copy', []);
-        } else {
-            successCount = await window.electron.copyItems(sources, targetPath);
-        }
-        return successCount;
     },
 
     getTags: async () => {
@@ -292,8 +193,18 @@ export const FileSystem = {
         return await window.electron.readImageMetadata(filePath);
     },
 
+    getImageDimensions: async (filePath) => {
+        if (!window.electron?.getImageDimensions) return null;
+        return await window.electron.getImageDimensions(filePath);
+    },
+
     getThumbnail: async (filePath, size) => {
         return await window.electron.getThumbnail(filePath, size);
+    },
+
+    saveThumbnailCache: async (filePath, size, dataUrl) => {
+        if (!window.electron?.saveThumbnailCache) return null;
+        return await window.electron.saveThumbnailCache(filePath, size, dataUrl);
     },
 
     startDrag: (paths) => {

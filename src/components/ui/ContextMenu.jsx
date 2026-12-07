@@ -20,33 +20,33 @@ const ContextMenu = ({ x, y, options, onClose, isSubmenu = false, parentRect = n
         return () => document.removeEventListener('mousedown', handleClickOutside, true);
     }, [onClose, isSubmenu]);
 
-    const [pos, setPos] = useState({ top: y, left: x });
-
     useLayoutEffect(() => {
-        if (menuRef.current) {
-            const rect = menuRef.current.getBoundingClientRect();
-            const windowW = window.innerWidth;
-            const windowH = window.innerHeight;
+        const el = menuRef.current;
+        if (!el) return;
+        el.style.top = `${y}px`;
+        el.style.left = `${x}px`;
 
-            let finalX = x;
-            let finalY = y;
+        const rect = el.getBoundingClientRect();
+        const windowW = window.innerWidth;
+        const windowH = window.innerHeight;
 
-            if (isSubmenu && parentRect) {
-                if (x + rect.width > windowW) {
-                    finalX = parentRect.left - rect.width;
-                }
-            } else {
-                if (x + rect.width > windowW) {
-                    finalX = x - rect.width;
-                }
+        let finalX = x;
+        let finalY = y;
+
+        if (isSubmenu && parentRect) {
+            if (x + rect.width > windowW) {
+                finalX = parentRect.left - rect.width;
             }
-
-            if (y + rect.height > windowH) {
-                finalY = windowH - rect.height - 5; // Prevent clipping
-            }
-
-            setPos({ top: finalY, left: finalX });
+        } else if (x + rect.width > windowW) {
+            finalX = x - rect.width;
         }
+
+        if (y + rect.height > windowH) {
+            finalY = Math.max(5, windowH - rect.height - 5);
+        }
+
+        el.style.top = `${finalY}px`;
+        el.style.left = `${finalX}px`;
     }, [x, y, options, isSubmenu, parentRect]);
 
     const handleMouseEnter = (e, index, option) => {
@@ -59,8 +59,8 @@ const ContextMenu = ({ x, y, options, onClose, isSubmenu = false, parentRect = n
     };
 
     const style = {
-        top: pos.top,
-        left: pos.left,
+        top: y,
+        left: x,
         minWidth: '150px'
     };
 
