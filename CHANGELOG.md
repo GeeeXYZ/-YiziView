@@ -1,3 +1,17 @@
+## v1.0.1
+
+🐛 Fixes
+- Fix inverted initial camera orientation for GLB/GLTF thumbnails and 3D viewer to face front (-Z)
+- Align studio key and fill lighting with the front-facing 3D camera pose
+- Bump 3D thumbnail cache version to automatically refresh stale back-facing thumbnails
+
+---
+
+🐛 修复
+- 修复 GLB/GLTF 缩略图与 3D 查看器初始视角背对镜头的问题，默认面向正面 (-Z)
+- 同步调整 3D 工作室主光与补光方向以匹配正面初始视角
+- 升级 3D 缩略图缓存版本，自动重绘旧的背面缩略图缓存
+
 ## v1.0.0
 
 ✨ Features
