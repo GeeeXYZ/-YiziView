@@ -2133,6 +2133,8 @@ async function generateThumbnailInternal(filePath, size = 600) {
   return toMediaUrl(cachePath);
 }
 
+const MODEL_THUMBNAIL_CACHE_VERSION = 'v2';
+
 ipcMain.handle('get-thumbnail', async (event, filePath, size = 600) => {
   const ext = path.extname(filePath).toLowerCase();
   if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) {
@@ -2143,7 +2145,7 @@ ipcMain.handle('get-thumbnail', async (event, filePath, size = 600) => {
   if (['.glb', '.gltf'].includes(ext)) {
     const cacheDir = getThumbnailCacheDir();
     const hash = crypto.createHash('md5').update(filePath).digest('hex');
-    const cachePath = path.join(cacheDir, `${hash}_${size}.jpg`);
+    const cachePath = path.join(cacheDir, `${hash}_${size}_${MODEL_THUMBNAIL_CACHE_VERSION}.jpg`);
     try {
       const [sourceStats, cacheStats] = await Promise.all([fs.stat(filePath), fs.stat(cachePath)]);
       if (sourceStats.mtimeMs <= cacheStats.mtimeMs) {
@@ -2203,7 +2205,7 @@ ipcMain.handle('save-thumbnail-cache', async (event, { filePath, size = 600, dat
 
     const cacheDir = await ensureThumbnailCacheDir();
     const hash = crypto.createHash('md5').update(filePath).digest('hex');
-    const cachePath = path.join(cacheDir, `${hash}_${size}.jpg`);
+    const cachePath = path.join(cacheDir, `${hash}_${size}_${MODEL_THUMBNAIL_CACHE_VERSION}.jpg`);
     const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
 
     const buffer = Buffer.from(match[2], 'base64');

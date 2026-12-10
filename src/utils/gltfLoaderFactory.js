@@ -172,3 +172,29 @@ export function normalizeModel(model, targetExtent = 2.0) {
         radius: Math.max(sphere.radius, 0.1),
     };
 }
+
+/**
+ * Compute default 3/4 front-facing camera pose for normalized GLB/GLTF models.
+ * Most game/character GLB assets face -Z, so the camera is placed on the -Z side
+ * (180° + 28° azimuth) looking back toward the model center.
+ *
+ * @param {THREE.Vector3} center
+ * @param {number} radius
+ * @param {number} fovDeg
+ * @param {number} [marginMultiplier=1.22]
+ * @returns {{ position: THREE.Vector3, distance: number }}
+ */
+export function computeHeroCameraPose(center, radius, fovDeg, marginMultiplier = 1.22) {
+    const fovRad = THREE.MathUtils.degToRad(fovDeg);
+    const distance = (radius / Math.sin(fovRad / 2)) * marginMultiplier;
+    const azimuth = THREE.MathUtils.degToRad(208); // -Z front-facing 3/4 view
+    const elevation = THREE.MathUtils.degToRad(16);
+
+    const position = new THREE.Vector3(
+        center.x + distance * Math.cos(elevation) * Math.sin(azimuth),
+        center.y + distance * Math.sin(elevation),
+        center.z + distance * Math.cos(elevation) * Math.cos(azimuth)
+    );
+
+    return { position, distance };
+}

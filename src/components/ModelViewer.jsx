@@ -18,6 +18,7 @@ import {
     disposeObject3D,
     normalizeModel,
     collectModelStats,
+    computeHeroCameraPose,
 } from '../utils/gltfLoaderFactory';
 import { useTranslation } from '../hooks/useTranslation';
 
@@ -78,7 +79,7 @@ const ModelViewer = ({ url, onStats }) => {
         clayMaterial: null,
         originalMaterials: new Map(), // mesh -> Material | Material[]
         originalWireframe: new Map(), // material -> boolean
-        defaultCameraPos: new THREE.Vector3(2.4, 1.8, 3.0),
+        defaultCameraPos: new THREE.Vector3(-2.2, 1.6, -3.2),
         defaultTarget: new THREE.Vector3(0, 0.8, 0),
         rafId: null,
     });
@@ -164,11 +165,11 @@ const ModelViewer = ({ url, onStats }) => {
         scene.add(hemiLight);
 
         const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
-        keyLight.position.set(4, 6, 4.5);
+        keyLight.position.set(-4, 6, -4.5);
         scene.add(keyLight);
 
         const fillLight = new THREE.DirectionalLight(0xc2d8ff, 0.55);
-        fillLight.position.set(-4.5, 2.5, -3.5);
+        fillLight.position.set(4.5, 2.5, 3.5);
         scene.add(fillLight);
 
         const gridHelper = new THREE.GridHelper(10, 20, preset.gridMain, preset.gridSub);
@@ -177,7 +178,7 @@ const ModelViewer = ({ url, onStats }) => {
         scene.add(gridHelper);
 
         const camera = new THREE.PerspectiveCamera(40, width / height, 0.01, 200);
-        camera.position.set(2.4, 1.8, 3.0);
+        camera.position.set(-2.2, 1.6, -3.2);
 
         const controls = new OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
@@ -327,17 +328,8 @@ const ModelViewer = ({ url, onStats }) => {
                 const latest = viewOptsRef.current;
                 applyMaterialModes(latest.clayMode, latest.wireframe);
 
-                // Compute hero 3/4 camera framing
-                const fovRad = THREE.MathUtils.degToRad(state.camera.fov);
-                const distance = (radius / Math.sin(fovRad / 2)) * 1.28;
-                const azimuth = THREE.MathUtils.degToRad(34);
-                const elevation = THREE.MathUtils.degToRad(18);
-
-                const camPos = new THREE.Vector3(
-                    center.x + distance * Math.cos(elevation) * Math.sin(azimuth),
-                    center.y + distance * Math.sin(elevation),
-                    center.z + distance * Math.cos(elevation) * Math.cos(azimuth)
-                );
+                // Compute front-facing 3/4 camera framing
+                const { position: camPos, distance } = computeHeroCameraPose(center, radius, state.camera.fov, 1.28);
 
                 state.defaultCameraPos.copy(camPos);
                 state.defaultTarget.copy(center);

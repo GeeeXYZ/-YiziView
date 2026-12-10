@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { createGLTFLoader, disposeObject3D, normalizeModel } from './gltfLoaderFactory';
+import { createGLTFLoader, disposeObject3D, normalizeModel, computeHeroCameraPose } from './gltfLoaderFactory';
 
 const MAX_MEMORY_CACHE = 200;
 
@@ -62,16 +62,16 @@ class ModelThumbnailGenerator {
         scene.background = new THREE.Color('#1c1e24');
         scene.environment = envRT.texture;
 
-        // Soft 3-point studio lighting to complement IBL
+        // Soft 3-point studio lighting aligned with the -Z front-facing hero camera
         const hemiLight = new THREE.HemisphereLight(0xffffff, 0x262934, 0.7);
         scene.add(hemiLight);
 
         const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
-        keyLight.position.set(3.5, 5.0, 4.0);
+        keyLight.position.set(-3.5, 5.0, -4.0);
         scene.add(keyLight);
 
         const fillLight = new THREE.DirectionalLight(0xb8d0ff, 0.55);
-        fillLight.position.set(-4.0, 2.0, -3.0);
+        fillLight.position.set(4.0, 2.5, 3.0);
         scene.add(fillLight);
 
         const camera = new THREE.PerspectiveCamera(36, 1, 0.01, 100);
@@ -242,20 +242,13 @@ class ModelThumbnailGenerator {
             pivot = normalized.pivot;
             this.scene.add(pivot);
 
-            // Frame the normalized model from a balanced 3/4 hero angle
+            // Frame the normalized model from a front-facing 3/4 hero angle
             const { center, radius } = normalized;
-            const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
-            const distance = (radius / Math.sin(fovRad / 2)) * 1.18;
-
-            const azimuth = THREE.MathUtils.degToRad(32);
-            const elevation = THREE.MathUtils.degToRad(18);
-            const camX = center.x + distance * Math.cos(elevation) * Math.sin(azimuth);
-            const camY = center.y + distance * Math.sin(elevation);
-            const camZ = center.z + distance * Math.cos(elevation) * Math.cos(azimuth);
+            const { position, distance } = computeHeroCameraPose(center, radius, this.camera.fov, 1.18);
 
             this.camera.near = Math.max(0.01, distance - radius * 3);
             this.camera.far = distance + radius * 4;
-            this.camera.position.set(camX, camY, camZ);
+            this.camera.position.copy(position);
             this.camera.lookAt(center);
             this.camera.updateProjectionMatrix();
 
